@@ -11,7 +11,7 @@ use vidpipe_core::FailureCategory;
 use vidpipe_core::{
     FacebookAccount, FacebookRecord, Failure, HistoryEntry, Job, JobId, JobStatus, Language,
     LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Stage, StatsEvent,
-    StatsEventKind, Store, StoreError, VideoInfo, VideoRef,
+    StatsEventKind, Store, StoreError, UploadSession, Uploaded, VideoInfo, VideoRef,
 };
 
 /// Schema migrations, applied in order. Index + 1 is the `user_version`.
@@ -95,6 +95,11 @@ const MIGRATIONS: &[&str] = &[
         category    TEXT,
         bytes       INTEGER
      );",
+    // 8, Crash-safe uploads (#10): a video uploaded and not yet posted:
+    // `reel` (video ID, upload URL) or `page_video` (file handle).
+    "ALTER TABLE jobs ADD COLUMN uploaded_kind TEXT;
+     ALTER TABLE jobs ADD COLUMN uploaded_id   TEXT;
+     ALTER TABLE jobs ADD COLUMN uploaded_url  TEXT;",
 ];
 
 const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
@@ -102,7 +107,7 @@ const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
     info_size, info_language, info_file, info_poster,
     failure_title, failure_cause, failure_action, failure_details,
     page_id, post_type, post_video_id, post_link, post_published_ms,
-    publish_at_ms, post_scheduled";
+    publish_at_ms, post_scheduled, uploaded_kind, uploaded_id, uploaded_url";
 
 pub struct SqliteStore {
     conn: Connection,
@@ -224,6 +229,17 @@ impl Store for SqliteStore {
         let (video_kind, video) = video_to_columns(&job.video);
         let info = job.info.as_ref();
         let failure = job.failure.as_ref();
+        let (uploaded_kind, uploaded_id, uploaded_url) = match &job.uploaded {
+            None => (None, None, None),
+            Some(Uploaded::Reel(session)) => (
+                Some("reel"),
+                Some(session.video_id.as_str()),
+                Some(session.upload_url.as_str()),
+            ),
+            Some(Uploaded::PageVideo { file_handle }) => {
+                (Some("page_video"), Some(file_handle.as_str()), None)
+            }
+        };
         let changed = self
             .conn
             .execute(
@@ -234,7 +250,8 @@ impl Store for SqliteStore {
                     failure_title = ?16, failure_cause = ?17, failure_action = ?18,
                     failure_details = ?19, page_id = ?20, post_type = ?21,
                     post_video_id = ?22, post_link = ?23, post_published_ms = ?24,
-                    publish_at_ms = ?25, post_scheduled = ?26
+                    publish_at_ms = ?25, post_scheduled = ?26,
+                    uploaded_kind = ?27, uploaded_id = ?28, uploaded_url = ?29
                  WHERE id = ?1",
                 params![
                     job.id.0 as i64,
@@ -264,6 +281,9 @@ impl Store for SqliteStore {
                     job.post.as_ref().map(|p| time_to_column(p.published_at)),
                     job.publish_at.map(time_to_column),
                     job.post.as_ref().is_some_and(|p| p.scheduled),
+                    uploaded_kind,
+                    uploaded_id,
+                    uploaded_url,
                 ],
             )
             .map_err(raw)?;
@@ -587,6 +607,9 @@ struct SavedJob {
     post_published_ms: Option<i64>,
     publish_at_ms: Option<i64>,
     post_scheduled: bool,
+    uploaded_kind: Option<String>,
+    uploaded_id: Option<String>,
+    uploaded_url: Option<String>,
 }
 
 impl SavedJob {
@@ -620,6 +643,9 @@ impl SavedJob {
             post_published_ms: row.get(24)?,
             publish_at_ms: row.get(25)?,
             post_scheduled: row.get(26)?,
+            uploaded_kind: row.get(27)?,
+            uploaded_id: row.get(28)?,
+            uploaded_url: row.get(29)?,
         })
     }
 
@@ -656,6 +682,17 @@ impl SavedJob {
         job.failure = failure;
         job.page = self.page_id.map(PageId);
         job.publish_at = self.publish_at_ms.map(time_from_column);
+        job.uploaded = match (self.uploaded_kind.as_deref(), self.uploaded_id) {
+            (Some("reel"), Some(video_id)) => Some(Uploaded::Reel(UploadSession {
+                video_id,
+                upload_url: self.uploaded_url.unwrap_or_default(),
+            })),
+            (Some("page_video"), Some(file_handle)) => Some(Uploaded::PageVideo { file_handle }),
+            (None, _) => None,
+            (Some(other), _) => {
+                return Err(StoreError::new(format!("unknown uploaded kind {other:?}")));
+            }
+        };
         job.post = match (self.post_type, self.post_link) {
             (Some(post_type), Some(link)) => Some(PublishedPost {
                 post_type: post_type_from_column(&post_type)?,

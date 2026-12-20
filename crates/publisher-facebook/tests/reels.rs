@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use fake_graph::{FakeGraph, graph_error, ok};
 use vidpipe_core::{
-    JobId, PageId, PageToken, PostType, PublishRequest, PublishStep, PublisherErrorKind,
-    UploadProgress, UploadSession, run_publish,
+    JobId, PageId, PageToken, PostType, PublishPhase, PublishRequest, PublishStep,
+    PublisherErrorKind, UploadProgress, UploadSession, run_publish,
 };
 use vidpipe_publisher_facebook::GraphPublisher;
 
@@ -41,6 +41,7 @@ fn request(file: &std::path::Path) -> PublishRequest {
         description: "Sleepy cat 😴 #cats & dogs".into(),
         uploader: None,
         publish_at: None,
+        phase: PublishPhase::Upload,
     }
 }
 
@@ -55,6 +56,14 @@ fn publish(graph: &FakeGraph, request: &PublishRequest) -> Vec<PublishStep> {
     let mut publisher = GraphPublisher::with_graph_url(&graph.base_url);
     let mut steps = Vec::new();
     run_publish(&mut publisher, request, &mut |r| steps.push(r.step));
+    // The core asks for the post once the upload is saved.
+    if let Some(PublishStep::Uploaded(uploaded)) = steps.last().cloned() {
+        let post = PublishRequest {
+            phase: PublishPhase::Post(uploaded),
+            ..request.clone()
+        };
+        run_publish(&mut publisher, &post, &mut |r| steps.push(r.step));
+    }
     steps
 }
 

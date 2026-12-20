@@ -53,12 +53,14 @@ pub enum FailureCategory {
     RateLimited,
     ReelLimitReached,
     FacebookOther,
+    /// Facebook refused the video itself.
+    VideoRejected,
     /// Publishing couldn't start: no Page, no connection or no token.
     PublishNotReady,
 }
 
 impl FailureCategory {
-    pub const ALL: [FailureCategory; 12] = [
+    pub const ALL: [FailureCategory; 13] = [
         FailureCategory::ToolBroken,
         FailureCategory::VideoUnavailable,
         FailureCategory::UnsupportedLink,
@@ -70,6 +72,7 @@ impl FailureCategory {
         FailureCategory::RateLimited,
         FailureCategory::ReelLimitReached,
         FailureCategory::FacebookOther,
+        FailureCategory::VideoRejected,
         FailureCategory::PublishNotReady,
     ];
 
@@ -87,6 +90,7 @@ impl FailureCategory {
             FailureCategory::RateLimited => "Facebook rate limit",
             FailureCategory::ReelLimitReached => "Daily Reel limit",
             FailureCategory::FacebookOther => "Other Facebook error",
+            FailureCategory::VideoRejected => "Video rejected by Facebook",
             FailureCategory::PublishNotReady => "Not ready to publish",
         }
     }
@@ -105,6 +109,7 @@ impl FailureCategory {
             FailureCategory::RateLimited => "rate_limited",
             FailureCategory::ReelLimitReached => "reel_limit_reached",
             FailureCategory::FacebookOther => "facebook_other",
+            FailureCategory::VideoRejected => "video_rejected",
             FailureCategory::PublishNotReady => "publish_not_ready",
         }
     }
@@ -131,6 +136,7 @@ impl FailureCategory {
             PublisherErrorKind::PermissionMissing => FailureCategory::PermissionMissing,
             PublisherErrorKind::RateLimited => FailureCategory::RateLimited,
             PublisherErrorKind::ReelLimitReached => FailureCategory::ReelLimitReached,
+            PublisherErrorKind::VideoRejected => FailureCategory::VideoRejected,
             PublisherErrorKind::Other => FailureCategory::FacebookOther,
         }
     }

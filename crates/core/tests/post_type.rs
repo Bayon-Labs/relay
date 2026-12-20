@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use vidpipe_core::fakes::{
-    FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, PublisherStep,
+    FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, PublisherStep, publish_through,
 };
 use vidpipe_core::{
     Command, Event, FetchReport, FetchStep, FetchedVideo, InstalledTool, JobId, JobStatus, Notice,
-    PageId, PageToken, Pipeline, PostType, PublishReport, PublishRequest, PublishStep,
-    PublisherError, PublisherErrorKind, Stage, Tool, ToolsReport, UserToken, VideoUploader,
-    run_publish,
+    PageId, PageToken, Pipeline, PostType, PublishPhase, PublishReport, PublishRequest,
+    PublishStep, PublisherError, PublisherErrorKind, Stage, Tool, ToolsReport, UserToken,
+    VideoUploader, run_publish,
 };
 
 const LINK: &str = "https://www.tiktok.com/@owner/video/111";
@@ -204,6 +204,7 @@ fn a_page_video_is_requested_with_the_developer_app_and_user_token_for_the_resum
                 user_token: UserToken("long-lived-abc".into()),
             }),
             publish_at: None,
+            phase: PublishPhase::Upload,
         }]
     );
 }
@@ -219,10 +220,7 @@ fn run_publish_uploads_a_page_video_resumably_then_posts_it_to_the_pages_videos(
         .pop()
         .unwrap();
 
-    let mut steps = Vec::new();
-    run_publish(&mut world.publisher.clone(), &request, &mut |r| {
-        steps.push(r.step)
-    });
+    let events = publish_through(&mut pipeline, &mut world.publisher.clone(), request);
 
     assert_eq!(
         world.publisher.publish_calls(),
@@ -232,18 +230,10 @@ fn run_publish_uploads_a_page_video_resumably_then_posts_it_to_the_pages_videos(
             "post video 1 handle-1 Sleepy cat #cats".to_owned(),
         ]
     );
-    match steps.last().unwrap() {
-        PublishStep::Published(post) => {
-            assert_eq!(post.post_type, PostType::PageVideo);
-            assert_eq!(post.video_id, "video-1");
-            assert_eq!(post.link, "https://www.facebook.com/1/videos/video-1");
-        }
-        other => panic!("{other:?}"),
-    }
-    let events = pipeline.execute(Command::RecordPublish(PublishReport {
-        job: JOB,
-        step: steps.pop().unwrap(),
-    }));
+    let post = pipeline.read_model().queue[0].post.clone().unwrap();
+    assert_eq!(post.post_type, PostType::PageVideo);
+    assert_eq!(post.video_id, "video-1");
+    assert_eq!(post.link, "https://www.facebook.com/1/videos/video-1");
     assert!(events.contains(&Event::Published(JOB)));
     assert_eq!(
         pipeline.read_model().history[0].post.post_type,
@@ -267,15 +257,22 @@ fn when_the_page_reaches_its_daily_reel_limit_the_job_falls_back_to_a_page_video
             "POST /1/video_reels (finish): Graph API error 4",
         ),
     );
-    let mut steps = Vec::new();
-    run_publish(&mut world.publisher.clone(), &request, &mut |r| {
-        steps.push(r.step)
-    });
-
-    let events = pipeline.execute(Command::RecordPublish(PublishReport {
-        job: JOB,
-        step: steps.pop().unwrap(),
-    }));
+    let mut events = Vec::new();
+    let mut next = Some(request);
+    while let Some(request) = next.take() {
+        let mut reports = Vec::new();
+        run_publish(&mut world.publisher.clone(), &request, &mut |r| {
+            reports.push(r)
+        });
+        events = Vec::new();
+        for report in reports {
+            events.extend(pipeline.execute(Command::RecordPublish(report)));
+        }
+        // Upload, then the Reel's post, which Facebook refuses.
+        next = publishes(&events)
+            .pop()
+            .filter(|r| r.post_type == PostType::Reel);
+    }
 
     let notice = Notice::ReelLimitReached {
         page_name: "Cats".into(),
@@ -307,14 +304,11 @@ fn when_the_page_reaches_its_daily_reel_limit_the_job_falls_back_to_a_page_video
         )
     );
 
-    let mut steps = Vec::new();
-    run_publish(&mut world.publisher.clone(), &fallback[0], &mut |r| {
-        steps.push(r.step)
-    });
-    let events = pipeline.execute(Command::RecordPublish(PublishReport {
-        job: JOB,
-        step: steps.pop().unwrap(),
-    }));
+    let events = publish_through(
+        &mut pipeline,
+        &mut world.publisher.clone(),
+        fallback[0].clone(),
+    );
     assert!(events.contains(&Event::Published(JOB)), "{events:?}");
     assert_eq!(
         pipeline.read_model().history[0].post.post_type,
@@ -331,8 +325,8 @@ fn other_reel_failures_do_not_fall_back() {
     let events = pipeline.execute(Command::RecordPublish(PublishReport {
         job: JOB,
         step: PublishStep::Failed(PublisherError::new(
-            PublisherErrorKind::RateLimited,
-            "slow down",
+            PublisherErrorKind::PermissionMissing,
+            "(#200) no permission",
         )),
     }));
 

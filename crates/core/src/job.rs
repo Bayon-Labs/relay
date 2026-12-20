@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::fetch::FetchProgress;
 use crate::reel::{PostPlan, plan_post};
-use crate::{Failure, PageId, PublishedPost, UploadProgress};
+use crate::{Failure, PageId, PublishedPost, UploadProgress, Uploaded};
 
 /// Identifies a [`Job`] for its whole life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -143,6 +143,12 @@ pub struct Job {
     /// Facebook refused this Job as a Reel because its Page reached the
     /// daily Reel limit, so it posts as a Page Video. Never saved.
     pub reel_limit_reached: bool,
+    /// The video is uploaded to Facebook and may be posted any moment. Saved
+    /// before the post is made, so a quit can't lead to a second post.
+    pub uploaded: Option<Uploaded>,
+    /// A rate-limited publish waits until then to retry. Never saved: a
+    /// relaunch retries right away.
+    pub retry_at: Option<SystemTime>,
 }
 
 impl Job {
@@ -162,6 +168,8 @@ impl Job {
             publish_at: None,
             post: None,
             reel_limit_reached: false,
+            uploaded: None,
+            retry_at: None,
         }
     }
 

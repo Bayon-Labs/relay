@@ -4,7 +4,10 @@ use crate::transform::TransformError;
 use std::time::SystemTime;
 
 use crate::schedule::{ScheduleProblem, ScheduleWindow};
-use crate::{HistoryEntry, PostType, PublisherError, PublisherErrorKind, SecretsError, StoreError};
+use crate::{
+    HistoryEntry, PostType, PublishErrorKind, PublisherError, PublisherErrorKind, SecretsError,
+    StoreError,
+};
 
 /// A failure the Owner can see: a plain-language title, the likely cause and
 /// the primary action, with the raw error kept for "Show details".
@@ -254,6 +257,11 @@ impl Failure {
                 "Facebook allows 30 Reels a day from apps like vidpipe on each Page.",
                 "Try again tomorrow, or publish it as a Page Video",
             ),
+            PublisherErrorKind::VideoRejected => (
+                "Facebook rejected the video",
+                "Facebook didn't accept this video.",
+                "Check Show details for Facebook's reason",
+            ),
             PublisherErrorKind::Other => (
                 "Facebook reported a problem",
                 "Facebook refused the request.",
@@ -268,11 +276,18 @@ impl Failure {
         }
     }
 
-    /// Publishing to `page_name` failed; the cause and action follow the kind.
+    /// Publishing to `page_name` failed, in plain language by category.
     pub(crate) fn publish_failed(page_name: &str, error: PublisherError) -> Self {
+        Self::publish(page_name, error.kind.into(), error.details)
+    }
+
+    pub(crate) fn publish(page_name: &str, kind: PublishErrorKind, details: String) -> Self {
+        let (title, cause, action) = publish_message(kind);
         Self {
-            title: format!("Couldn't publish to {page_name}"),
-            ..Self::from_publisher(error)
+            title: title.replace("{page}", page_name),
+            cause: cause.into(),
+            action: action.into(),
+            details,
         }
     }
 
@@ -298,14 +313,36 @@ impl Failure {
         }
     }
 
+    /// The publish failure category this is, if it is one.
+    pub fn publish_kind(&self) -> Option<PublishErrorKind> {
+        PublishErrorKind::ALL.into_iter().find(|&kind| {
+            let (_, cause, action) = publish_message(kind);
+            self.cause == cause && self.action == action
+        })
+    }
+
+    /// vidpipe quit while a Page Video was being posted, so it may be on the
+    /// Page already. It's never posted again without the Owner.
     pub(crate) fn publish_interrupted() -> Self {
         Self {
             title: "Publishing was interrupted".into(),
-            cause: "vidpipe quit while the video was being published, so it may not be on \
-                    your Page."
+            cause: "vidpipe quit while Facebook was posting the video, so it may already be \
+                    on your Page."
                 .into(),
-            action: "Check your Page, then click Retry to publish again".into(),
+            action: "Check your Page, then click Retry only if the video isn't there".into(),
             details: String::new(),
+        }
+    }
+
+    /// The connection dropped while a Page Video was being posted.
+    pub(crate) fn post_unconfirmed(page_name: &str, error: PublisherError) -> Self {
+        Self {
+            title: format!("Couldn't confirm the post on {page_name}"),
+            cause: "The connection dropped while Facebook was posting the video, so it may \
+                    already be on your Page."
+                .into(),
+            action: "Check your Page, then click Retry only if the video isn't there".into(),
+            details: error.details,
         }
     }
 
@@ -467,6 +504,50 @@ fn fetch_message(kind: FetchErrorKind) -> (&'static str, &'static str, &'static 
         FetchErrorKind::Unknown => (
             "Couldn't fetch the video",
             "Something unexpected went wrong while downloading it.",
+            "Retry. If it keeps happening, check Show details",
+        ),
+    }
+}
+
+/// Each publish failure category's title (where `{page}` is the Page's
+/// name), likely cause and primary action.
+fn publish_message(kind: PublishErrorKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        PublishErrorKind::NotConnected => (
+            "Facebook isn't connected",
+            "vidpipe needs your Facebook account to publish to your Page.",
+            "Connect Facebook. The Job publishes by itself once you're connected",
+        ),
+        PublishErrorKind::AccessRevoked => (
+            "Facebook access has ended",
+            "Facebook no longer accepts vidpipe's login. It lasts about 60 days, and ends \
+             sooner if you change your Facebook password or remove the app.",
+            "Reconnect Facebook. The Job publishes by itself once you're connected",
+        ),
+        PublishErrorKind::PermissionMissing => (
+            "vidpipe can't post to {page}",
+            "A permission vidpipe needs was turned off, or your role on the Page changed.",
+            "Reconnect Facebook and allow every permission vidpipe asks for",
+        ),
+        PublishErrorKind::VideoRejected => (
+            "Facebook rejected the video",
+            "Facebook didn't accept this video. Its format, length or size may not suit \
+             Facebook, or it may break Facebook's rules.",
+            "Check Show details for Facebook's reason. Retry if you think it was a mistake",
+        ),
+        PublishErrorKind::RateLimited => (
+            "Facebook asked vidpipe to slow down",
+            "Too many requests reached Facebook in a short time.",
+            "Nothing to do. vidpipe tries again by itself in 10 minutes",
+        ),
+        PublishErrorKind::Offline => (
+            "Publishing waits for the internet",
+            "vidpipe couldn't reach Facebook. Your internet connection may be down.",
+            "Check your internet connection. Publishing carries on by itself when it's back",
+        ),
+        PublishErrorKind::Unknown => (
+            "Couldn't publish to {page}",
+            "Something unexpected went wrong while publishing the video.",
             "Retry. If it keeps happening, check Show details",
         ),
     }

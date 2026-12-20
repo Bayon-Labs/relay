@@ -232,6 +232,7 @@ pub enum PublisherStep {
     StartReel,
     UploadVideo,
     FinishReel,
+    FindReelPost,
     StartVideoUpload,
     UploadVideoFile,
     PostPageVideo,
@@ -247,6 +248,8 @@ struct PublisherState {
     publish_calls: Vec<String>,
     reels: u32,
     video_uploads: u32,
+    /// Each finished Reel's video ID and link.
+    reel_posts: Vec<(String, String)>,
 }
 
 impl FakePublisher {
@@ -269,7 +272,8 @@ impl FakePublisher {
     }
 
     /// The publishing calls made so far, such as `start 1`,
-    /// `upload reel-1 from 0` and `finish reel-1 <description>` for a Reel,
+    /// `upload reel-1 from 0`, `finish reel-1 <description>` and
+    /// `find reel-1` for a Reel,
     /// or `start upload <file name> <length>`, `upload file upload:1 from 0`
     /// and `post video 1 handle-1 <description>` for a Page Video.
     pub fn publish_calls(&self) -> Vec<String> {
@@ -446,10 +450,26 @@ impl Publisher for FakePublisher {
         state.publish_calls.push(call);
         state.take_failure(PublisherStep::FinishReel)?;
         check_page_token(page, token)?;
-        Ok(format!(
-            "https://www.facebook.com/reel/{}",
-            session.video_id
-        ))
+        let link = format!("https://www.facebook.com/reel/{}", session.video_id);
+        state
+            .reel_posts
+            .push((session.video_id.clone(), link.clone()));
+        Ok(link)
+    }
+
+    fn find_reel_post(
+        &mut self,
+        _token: &PageToken,
+        video_id: &str,
+    ) -> Result<Option<String>, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        state.publish_calls.push(format!("find {video_id}"));
+        state.take_failure(PublisherStep::FindReelPost)?;
+        Ok(state
+            .reel_posts
+            .iter()
+            .find(|(id, _)| id == video_id)
+            .map(|(_, link)| link.clone()))
     }
 
     /// Like the Graph API, only the long-lived user token is accepted.
@@ -862,4 +882,29 @@ impl LibraryFiles for FakeLibraryFiles {
         }
         Ok(())
     }
+}
+
+/// Does `request` the way the app does: runs it with `publisher`, feeds every
+/// report back to `pipeline`, and runs each publish request that asks for in
+/// turn (the post, after the upload). Returns every Event on the way.
+pub fn publish_through<S: Store>(
+    pipeline: &mut crate::Pipeline<S>,
+    publisher: &mut dyn Publisher,
+    request: crate::PublishRequest,
+) -> Vec<crate::Event> {
+    let mut events = Vec::new();
+    let mut next = Some(request);
+    while let Some(request) = next.take() {
+        let mut reports = Vec::new();
+        crate::run_publish(publisher, &request, &mut |r| reports.push(r));
+        for report in reports {
+            for event in pipeline.execute(crate::Command::RecordPublish(report)) {
+                if let crate::Event::PublishRequested(request) = &event {
+                    next = Some(request.clone());
+                }
+                events.push(event);
+            }
+        }
+    }
+    events
 }

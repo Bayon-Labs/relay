@@ -41,6 +41,91 @@ pub struct PublishRequest {
     /// When Facebook should publish the post; `None` publishes it now. The
     /// video is uploaded right away either way.
     pub publish_at: Option<SystemTime>,
+    /// Which part of the publish to do.
+    pub phase: PublishPhase,
+}
+
+/// A publish runs in two requests, so that the Job records the upload before
+/// anything is posted: a quit at any moment can then resume or safely
+/// restart, never post twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishPhase {
+    /// Upload the video and report [`PublishStep::Uploaded`]. Nothing is
+    /// posted, so this can always start over.
+    Upload,
+    /// Post the video uploaded earlier.
+    Post(Uploaded),
+    /// Finish a Reel whose post may already have been made when vidpipe quit
+    /// or lost the connection: ask Facebook first, and post only if it isn't.
+    /// One video ID can only ever become one post.
+    Recover(UploadSession),
+}
+
+/// A video uploaded to Facebook and not yet posted. Saved on the Job before
+/// the post is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Uploaded {
+    /// A Reel's upload session; its video ID becomes the post.
+    Reel(UploadSession),
+    /// A Page Video's uploaded file.
+    PageVideo { file_handle: String },
+}
+
+/// The ways a publish fails, each with its own plain-language Failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishErrorKind {
+    /// No Facebook account is connected.
+    NotConnected,
+    /// Facebook no longer accepts the login: expired, or the app was removed.
+    AccessRevoked,
+    /// A permission vidpipe needs was turned off.
+    PermissionMissing,
+    /// Facebook refused the video itself.
+    VideoRejected,
+    /// Facebook asked vidpipe to slow down; the Job waits and retries.
+    RateLimited,
+    /// Facebook couldn't be reached; the Job waits for the connection.
+    Offline,
+    Unknown,
+}
+
+impl PublishErrorKind {
+    pub const ALL: [PublishErrorKind; 7] = [
+        PublishErrorKind::NotConnected,
+        PublishErrorKind::AccessRevoked,
+        PublishErrorKind::PermissionMissing,
+        PublishErrorKind::VideoRejected,
+        PublishErrorKind::RateLimited,
+        PublishErrorKind::Offline,
+        PublishErrorKind::Unknown,
+    ];
+
+    /// Logging in again to Facebook fixes it.
+    pub fn needs_reconnect(self) -> bool {
+        matches!(
+            self,
+            PublishErrorKind::NotConnected
+                | PublishErrorKind::AccessRevoked
+                | PublishErrorKind::PermissionMissing
+        )
+    }
+}
+
+impl From<PublisherErrorKind> for PublishErrorKind {
+    fn from(kind: PublisherErrorKind) -> Self {
+        match kind {
+            PublisherErrorKind::Network => PublishErrorKind::Offline,
+            PublisherErrorKind::InvalidApp | PublisherErrorKind::InvalidToken => {
+                PublishErrorKind::AccessRevoked
+            }
+            PublisherErrorKind::PermissionMissing => PublishErrorKind::PermissionMissing,
+            PublisherErrorKind::RateLimited => PublishErrorKind::RateLimited,
+            PublisherErrorKind::VideoRejected => PublishErrorKind::VideoRejected,
+            PublisherErrorKind::ReelLimitReached | PublisherErrorKind::Other => {
+                PublishErrorKind::Unknown
+            }
+        }
+    }
 }
 
 /// The Resumable Upload API takes the Owner's developer app and a user
@@ -112,6 +197,9 @@ pub enum PublishStep {
     /// Facebook opened an upload session.
     Started(UploadSession),
     Progress(UploadProgress),
+    /// The video is uploaded and nothing is posted yet: the
+    /// [`PublishPhase::Upload`] request is done.
+    Uploaded(Uploaded),
     Published(PublishedPost),
     Failed(PublisherError),
 }
@@ -131,7 +219,7 @@ pub struct HistoryEntry {
     pub post: PublishedPost,
 }
 
-/// Does one publish with `publisher`, reporting each step. Runs on a
+/// Does one publish request with `publisher`, reporting each step. Runs on a
 /// background task; it blocks while uploading.
 pub fn run_publish(
     publisher: &mut dyn Publisher,
@@ -140,7 +228,7 @@ pub fn run_publish(
 ) {
     let job = request.job;
     let step = match publish(publisher, request, report) {
-        Ok(post) => PublishStep::Published(post),
+        Ok(step) => step,
         Err(error) => PublishStep::Failed(error),
     };
     report(PublishReport { job, step });
@@ -150,36 +238,79 @@ fn publish(
     publisher: &mut dyn Publisher,
     request: &PublishRequest,
     report: &mut dyn FnMut(PublishReport),
-) -> Result<PublishedPost, PublisherError> {
-    let job = request.job;
+) -> Result<PublishStep, PublisherError> {
     let (page, token) = (&request.page, &request.token);
+    let posted = |post_type, video_id, link| {
+        PublishStep::Published(PublishedPost {
+            post_type,
+            video_id,
+            link,
+            published_at: request.publish_at.unwrap_or_else(SystemTime::now),
+            scheduled: request.publish_at.is_some(),
+        })
+    };
+    match &request.phase {
+        PublishPhase::Upload => upload(publisher, request, report).map(PublishStep::Uploaded),
+        PublishPhase::Recover(session) => {
+            let link = match publisher.find_reel_post(token, &session.video_id)? {
+                Some(link) => link,
+                None => publisher.finish_reel(
+                    page,
+                    token,
+                    session,
+                    &request.description,
+                    request.publish_at,
+                )?,
+            };
+            Ok(posted(PostType::Reel, session.video_id.clone(), link))
+        }
+        PublishPhase::Post(Uploaded::Reel(session)) => {
+            let link = publisher.finish_reel(
+                page,
+                token,
+                session,
+                &request.description,
+                request.publish_at,
+            )?;
+            Ok(posted(PostType::Reel, session.video_id.clone(), link))
+        }
+        PublishPhase::Post(Uploaded::PageVideo { file_handle }) => {
+            let video = publisher.post_page_video(
+                page,
+                token,
+                file_handle,
+                &request.description,
+                request.publish_at,
+            )?;
+            Ok(posted(PostType::PageVideo, video.video_id, video.link))
+        }
+    }
+}
+
+/// Uploads the request's video without posting it.
+fn upload(
+    publisher: &mut dyn Publisher,
+    request: &PublishRequest,
+    report: &mut dyn FnMut(PublishReport),
+) -> Result<Uploaded, PublisherError> {
+    let (job, token) = (request.job, &request.token);
+    let progress = |report: &mut dyn FnMut(PublishReport), progress| {
+        report(PublishReport {
+            job,
+            step: PublishStep::Progress(progress),
+        })
+    };
     match request.post_type {
         PostType::Reel => {
-            let session = publisher.start_reel(page, token)?;
+            let session = publisher.start_reel(&request.page, token)?;
             report(PublishReport {
                 job,
                 step: PublishStep::Started(session.clone()),
             });
-            publisher.upload_video(&session, token, &request.file, 0, &mut |progress| {
-                report(PublishReport {
-                    job,
-                    step: PublishStep::Progress(progress),
-                })
+            publisher.upload_video(&session, token, &request.file, 0, &mut |p| {
+                progress(report, p)
             })?;
-            let link = publisher.finish_reel(
-                page,
-                token,
-                &session,
-                &request.description,
-                request.publish_at,
-            )?;
-            Ok(PublishedPost {
-                post_type: PostType::Reel,
-                video_id: session.video_id,
-                link,
-                published_at: request.publish_at.unwrap_or_else(SystemTime::now),
-                scheduled: request.publish_at.is_some(),
-            })
+            Ok(Uploaded::Reel(session))
         }
         PostType::PageVideo => {
             let Some(uploader) = &request.uploader else {
@@ -202,32 +333,11 @@ fn publish(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "video.mp4".to_owned());
             let session = publisher.start_video_upload(uploader, &file_name, length)?;
-            let handle = publisher.upload_video_file(
-                uploader,
-                &session,
-                &request.file,
-                0,
-                &mut |progress| {
-                    report(PublishReport {
-                        job,
-                        step: PublishStep::Progress(progress),
-                    })
-                },
-            )?;
-            let posted = publisher.post_page_video(
-                page,
-                token,
-                &handle,
-                &request.description,
-                request.publish_at,
-            )?;
-            Ok(PublishedPost {
-                post_type: PostType::PageVideo,
-                video_id: posted.video_id,
-                link: posted.link,
-                published_at: request.publish_at.unwrap_or_else(SystemTime::now),
-                scheduled: request.publish_at.is_some(),
-            })
+            let file_handle =
+                publisher.upload_video_file(uploader, &session, &request.file, 0, &mut |p| {
+                    progress(report, p)
+                })?;
+            Ok(Uploaded::PageVideo { file_handle })
         }
     }
 }

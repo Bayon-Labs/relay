@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use vidpipe_core::fakes::{
-    FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, PublisherStep,
+    FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, PublisherStep, publish_through,
 };
 use vidpipe_core::{
     Command, Event, FetchReport, FetchStep, HistoryEntry, InstalledTool, JobId, JobStatus, PageId,
-    PageToken, Pipeline, PostType, PublishReport, PublishRequest, PublishStep, PublishedPost,
-    PublisherError, PublisherErrorKind, Stage, Tool, ToolsReport, UploadProgress, run_publish,
+    PageToken, Pipeline, PostType, PublishPhase, PublishReport, PublishRequest, PublishStep,
+    PublishedPost, PublisherError, PublisherErrorKind, Stage, Tool, ToolsReport, UploadProgress,
+    Uploaded, run_publish,
 };
 
 const LINK: &str = "https://www.tiktok.com/@owner/video/111";
@@ -192,6 +193,7 @@ fn publish_asks_for_the_reel_with_the_edited_description_and_the_chosen_pages_to
             description: "Edited #cats".into(),
             uploader: None,
             publish_at: None,
+            phase: PublishPhase::Upload,
         }]
     );
     let job = &pipeline.read_model().queue[0];
@@ -202,7 +204,7 @@ fn publish_asks_for_the_reel_with_the_edited_description_and_the_chosen_pages_to
 }
 
 #[test]
-fn run_publish_starts_uploads_and_finishes_the_reel_reporting_each_step() {
+fn run_publish_uploads_the_reel_then_finishes_it_once_the_upload_is_saved() {
     let world = World::new();
     let file = video_file("run");
     let mut pipeline = world.at_review(&file);
@@ -217,18 +219,40 @@ fn run_publish_starts_uploads_and_finishes_the_reel_reporting_each_step() {
 
     assert_eq!(
         world.publisher.publish_calls(),
-        vec![
-            "start 1".to_owned(),
-            "upload reel-1 from 0".to_owned(),
-            "finish reel-1 Sleepy cat #cats".to_owned(),
-        ]
+        ["start 1", "upload reel-1 from 0"],
+        "nothing is posted by the upload"
     );
-    let steps: Vec<_> = reports.into_iter().map(|r| r.step).collect();
+    let steps: Vec<_> = reports.iter().map(|r| r.step.clone()).collect();
     assert!(matches!(&steps[0], PublishStep::Started(s) if s.video_id == "reel-1"));
     assert!(steps.contains(&PublishStep::Progress(UploadProgress {
         sent: 1000,
         total: 1000
     })));
+    let Some(PublishStep::Uploaded(uploaded)) = steps.last().cloned() else {
+        panic!("{steps:?}");
+    };
+    assert!(matches!(&uploaded, Uploaded::Reel(s) if s.video_id == "reel-1"));
+
+    let mut events = Vec::new();
+    for report in reports {
+        events.extend(pipeline.execute(Command::RecordPublish(report)));
+    }
+    assert_eq!(
+        world.store.saved_queue()[0].uploaded,
+        Some(uploaded.clone()),
+        "the upload is saved before the post is asked for"
+    );
+    let post = publishes(&events).pop().unwrap();
+    assert_eq!(post.phase, PublishPhase::Post(uploaded));
+
+    let mut steps = Vec::new();
+    run_publish(&mut world.publisher.clone(), &post, &mut |r| {
+        steps.push(r.step)
+    });
+    assert_eq!(
+        world.publisher.publish_calls().last().unwrap(),
+        "finish reel-1 Sleepy cat #cats"
+    );
     match steps.last().unwrap() {
         PublishStep::Published(post) => {
             assert_eq!(post.link, "https://www.facebook.com/reel/reel-1");
@@ -330,7 +354,7 @@ fn nothing_is_published_without_the_publish_command_even_after_a_relaunch() {
 }
 
 #[test]
-fn a_publish_cut_short_by_quitting_waits_for_the_owner_to_publish_again() {
+fn a_publish_cut_short_by_quitting_during_the_upload_starts_over_on_relaunch() {
     let world = World::new();
     let mut pipeline = world.at_review(&video_file("quit"));
     pipeline.execute(Command::Publish(JOB));
@@ -339,17 +363,13 @@ fn a_publish_cut_short_by_quitting_waits_for_the_owner_to_publish_again() {
     let mut relaunched = world.open();
     let events = relaunched.execute(Command::CheckTools);
 
-    assert!(publishes(&events).is_empty(), "{events:?}");
+    let again = publishes(&events);
+    assert_eq!(again.len(), 1, "{events:?}");
+    assert_eq!(again[0].phase, PublishPhase::Upload);
     let job = &relaunched.read_model().queue[0];
-    assert_eq!((job.stage, job.status), (Stage::Publish, JobStatus::Failed));
     assert_eq!(
-        job.failure.as_ref().unwrap().title,
-        "Publishing was interrupted"
-    );
-    assert_eq!(
-        publishes(&relaunched.execute(Command::RetryJob(JOB))).len(),
-        1,
-        "Retry publishes again"
+        (job.stage, job.status),
+        (Stage::Publish, JobStatus::Running)
     );
 }
 
@@ -363,25 +383,15 @@ fn a_failed_publish_is_explained_and_retry_publishes_again_with_any_new_edits() 
         .unwrap();
     world.publisher.fail_next(
         PublisherStep::FinishReel,
-        PublisherError::new(
-            PublisherErrorKind::Network,
-            "POST /1/video_reels: timed out",
-        ),
+        PublisherError::new(PublisherErrorKind::Other, "POST /1/video_reels: HTTP 500"),
     );
-    let mut reports = Vec::new();
-    run_publish(&mut world.publisher.clone(), &request, &mut |r| {
-        reports.push(r)
-    });
-    let mut events = Vec::new();
-    for report in reports {
-        events.extend(pipeline.execute(Command::RecordPublish(report)));
-    }
+    let events = publish_through(&mut pipeline, &mut world.publisher.clone(), request);
 
     let job = &pipeline.read_model().queue[0];
     assert_eq!(job.status, JobStatus::Failed);
     let failure = job.failure.clone().unwrap();
     assert_eq!(failure.title, "Couldn't publish to Cats");
-    assert_eq!(failure.details, "POST /1/video_reels: timed out");
+    assert_eq!(failure.details, "POST /1/video_reels: HTTP 500");
     assert!(events.contains(&Event::Failed(failure)));
     assert!(pipeline.read_model().history.is_empty());
 

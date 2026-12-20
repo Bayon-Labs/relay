@@ -6,11 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use vidpipe_core::fakes::{FakeClock, FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore};
+use vidpipe_core::fakes::{
+    FakeClock, FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, publish_through,
+};
 use vidpipe_core::{
     Command, Event, FetchReport, FetchStep, HistoryFilter, HistoryStatus, InstalledTool, JobId,
     JobStatus, PageId, Pipeline, PostType, PublishReport, PublishRequest, PublishStep,
-    ScheduleWindow, Stage, Tool, ToolsReport, run_publish,
+    ScheduleWindow, Stage, Tool, ToolsReport,
 };
 
 const LINK: &str = "https://www.tiktok.com/@owner/video/111";
@@ -240,10 +242,7 @@ fn a_scheduled_reel_is_uploaded_now_and_finished_as_scheduled() {
         .unwrap();
     assert_eq!(request.publish_at, Some(at));
 
-    let mut steps = Vec::new();
-    run_publish(&mut world.publisher.clone(), &request, &mut |r| {
-        steps.push(r.step)
-    });
+    publish_through(&mut pipeline, &mut world.publisher.clone(), request);
 
     assert_eq!(
         world.publisher.publish_calls(),
@@ -253,13 +252,9 @@ fn a_scheduled_reel_is_uploaded_now_and_finished_as_scheduled() {
             "finish reel-1 Sleepy cat #cats scheduled 1800172800",
         ]
     );
-    match steps.last().unwrap() {
-        PublishStep::Published(post) => {
-            assert!(post.scheduled);
-            assert_eq!(post.published_at, at);
-        }
-        other => panic!("{other:?}"),
-    }
+    let post = pipeline.read_model().queue[0].post.clone().unwrap();
+    assert!(post.scheduled);
+    assert_eq!(post.published_at, at);
 }
 
 #[test]
@@ -272,17 +267,15 @@ fn a_scheduled_page_video_is_posted_unpublished_with_its_time() {
         .pop()
         .unwrap();
 
-    let mut steps = Vec::new();
-    run_publish(&mut world.publisher.clone(), &request, &mut |r| {
-        steps.push(r.step)
-    });
+    publish_through(&mut pipeline, &mut world.publisher.clone(), request);
 
     let calls = world.publisher.publish_calls();
     assert_eq!(
         calls.last().unwrap(),
         "post video 1 handle-1 Sleepy cat #cats scheduled 1800172800"
     );
-    assert!(matches!(steps.last(), Some(PublishStep::Published(p)) if p.scheduled));
+    let post = pipeline.read_model().queue[0].post.clone().unwrap();
+    assert!(post.scheduled);
 }
 
 #[test]
@@ -294,9 +287,7 @@ fn history_shows_scheduled_until_the_time_passes_then_published() {
     let request = publishes(&pipeline.execute(Command::Publish(JOB)))
         .pop()
         .unwrap();
-    run_publish(&mut world.publisher.clone(), &request, &mut |report| {
-        pipeline.execute(Command::RecordPublish(report));
-    });
+    publish_through(&mut pipeline, &mut world.publisher.clone(), request);
 
     let model = pipeline.read_model();
     assert_eq!(model.queue[0].status, JobStatus::Published);
@@ -350,9 +341,7 @@ fn a_scheduled_post_is_recorded_for_stats_as_scheduled() {
     let request = publishes(&pipeline.execute(Command::Publish(JOB)))
         .pop()
         .unwrap();
-    run_publish(&mut world.publisher.clone(), &request, &mut |r| {
-        pipeline.execute(Command::RecordPublish(r));
-    });
+    publish_through(&mut pipeline, &mut world.publisher.clone(), request);
 
     let kinds: Vec<_> = pipeline
         .read_model()

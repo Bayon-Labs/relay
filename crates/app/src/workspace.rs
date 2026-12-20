@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use gpui_component::button::{Button, ButtonVariants as _};
 use vidpipe_core::{
-    Banner, Command, Event, Failure, FetchErrorKind, Job, JobId, JobStatus, Pipeline, ReadModel,
+    Banner, Command, Event, Failure, FetchErrorKind, Job, JobId, JobStatus, Pipeline,
+    PublishErrorKind, ReadModel,
 };
 use vidpipe_fetcher_ytdlp::connection::is_online;
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
@@ -166,6 +167,7 @@ impl Workspace {
             Event::PublishRequested(request) => self.jobs.publish(request, cx),
             Event::OpenBrowser { url } => cx.open_url(&url),
             Event::LibraryFolderChanged(folder) => self.jobs.move_library(folder),
+            Event::RetryLater { at } => retry_at(at, cx),
             _ => {}
         }
     }
@@ -479,13 +481,41 @@ fn watch_connection(cx: &mut Context<Workspace>) {
     .detach();
 }
 
+/// Sends [`Command::RetryDue`] at `at`, so a rate-limited publish retries.
+fn retry_at(at: std::time::SystemTime, cx: &mut Context<Workspace>) {
+    let wait = at
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    cx.spawn(async move |workspace, cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = workspace.update(cx, |workspace, cx| workspace.send(Command::RetryDue, cx));
+    })
+    .detach();
+}
+
 /// A banner across the top of the Queue for every Job that failed one way,
 /// with its primary action.
 fn render_banner(banner: &Banner, cx: &Context<Workspace>) -> AnyElement {
     let id = banner.jobs[0].0;
-    let button = match banner.kind {
-        Some(FetchErrorKind::Offline) => None,
-        Some(FetchErrorKind::ToolBroken) => Some(
+    let button = match (banner.kind, banner.publish_kind) {
+        (_, Some(PublishErrorKind::Offline | PublishErrorKind::RateLimited)) => None,
+        // Settings has the Connect Facebook button; once connected, the Jobs
+        // retry by themselves.
+        (_, Some(kind)) if kind.needs_reconnect() => Some(
+            Button::new(("banner-action", id))
+                .danger()
+                .label(if kind == PublishErrorKind::NotConnected {
+                    "Connect Facebook"
+                } else {
+                    "Reconnect Facebook"
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.section = Section::Settings;
+                    cx.notify();
+                })),
+        ),
+        (Some(FetchErrorKind::Offline), _) => None,
+        (Some(FetchErrorKind::ToolBroken), _) => Some(
             Button::new(("banner-action", id))
                 .danger()
                 .label("Update tools & retry")

@@ -67,6 +67,15 @@ pub trait Publisher: Send {
         scheduled_for: Option<SystemTime>,
     ) -> Result<String, PublisherError>;
 
+    /// The link of the post Reel `video_id` became, if its finish already
+    /// went through (published or scheduled); `None` if Facebook hasn't
+    /// posted it. Lets an interrupted publish resume without a second post.
+    fn find_reel_post(
+        &mut self,
+        token: &PageToken,
+        video_id: &str,
+    ) -> Result<Option<String>, PublisherError>;
+
     /// Publishing a Page Video, step 1: opens a Resumable Upload API session
     /// for a file of `file_length` bytes, and returns its ID
     /// (`upload:<session>`).
@@ -196,6 +205,9 @@ pub enum PublisherErrorKind {
     /// The Page has published as many Reels through the API as Facebook
     /// allows in 24 hours. Posting as a Page Video still works.
     ReelLimitReached,
+    /// Facebook refused the video itself: its file, format, length or
+    /// content.
+    VideoRejected,
     /// Anything else Facebook reported.
     Other,
 }

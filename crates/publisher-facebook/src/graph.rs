@@ -405,6 +405,39 @@ impl Publisher for GraphPublisher {
         })
     }
 
+    fn find_reel_post(
+        &mut self,
+        token: &PageToken,
+        video_id: &str,
+    ) -> Result<Option<String>, PublisherError> {
+        // A video's `status.publishing_phase` is `not_started` until its
+        // finish went through ("Reels Publishing API", checking upload status).
+        let video: VideoStatus = self.get(
+            &format!("{}/{video_id}", self.graph_url),
+            &[
+                ("fields", "status,permalink_url"),
+                ("access_token", &token.0),
+            ],
+            &[&token.0],
+            Context::Other,
+        )?;
+        let phase = video
+            .status
+            .and_then(|s| s.publishing_phase)
+            .map(|p| p.status)
+            .unwrap_or_default();
+        if phase.is_empty() || phase == "not_started" {
+            return Ok(None);
+        }
+        Ok(Some(
+            match video.permalink_url.filter(|url| !url.is_empty()) {
+                Some(url) if url.starts_with('/') => format!("https://www.facebook.com{url}"),
+                Some(url) => url,
+                None => format!("https://www.facebook.com/reel/{video_id}"),
+            },
+        ))
+    }
+
     // The Page Video flow follows "Publish Videos to a Facebook Page"
     // (https://developers.facebook.com/docs/video-api/guides/publishing/,
     // checked 2026-12-20): the Resumable Upload API (POST /{app-id}/uploads,
@@ -562,6 +595,23 @@ struct Success {
 }
 
 #[derive(Deserialize)]
+struct VideoStatus {
+    status: Option<StatusPhases>,
+    permalink_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StatusPhases {
+    publishing_phase: Option<Phase>,
+}
+
+#[derive(Deserialize)]
+struct Phase {
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Deserialize)]
 struct Permalink {
     permalink_url: Option<String>,
 }
@@ -650,7 +700,18 @@ fn classify(error: &GraphError, context: Context) -> PublisherErrorKind {
         100 if context == Context::CodeExchange => PublisherErrorKind::InvalidToken,
         102 | 190 | 463 | 467 => PublisherErrorKind::InvalidToken,
         10 | 200..=299 => PublisherErrorKind::PermissionMissing,
-        4 | 17 | 32 | 341 | 613 | 80001 => PublisherErrorKind::RateLimited,
+        4 | 17 | 32 | 341 | 613 | 80001..=80014 => PublisherErrorKind::RateLimited,
+        // Video API errors: 35x/38x/39x are problems with the video file or
+        // its upload (format, length, size, corruption), 6000-6099 are video
+        // upload failures, and 1363xxx subcodes are Reels-specific refusals
+        // such as duration or aspect ratio. 368 is a policy block.
+        350..=399 | 6000..=6099 => PublisherErrorKind::VideoRejected,
+        _ if error
+            .error_subcode
+            .is_some_and(|s| (1_363_000..1_364_000).contains(&s)) =>
+        {
+            PublisherErrorKind::VideoRejected
+        }
         _ => PublisherErrorKind::Other,
     }
 }

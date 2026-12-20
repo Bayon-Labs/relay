@@ -157,6 +157,7 @@ pub fn stage_and_status(job: &Job) -> String {
         Stage::Publish => "Publish".to_owned(),
     };
     let status = match (job.stage, job.status) {
+        (_, JobStatus::Waiting) if job.retry_at.is_some() => "Waiting to retry".to_owned(),
         (_, JobStatus::Waiting) if job.failure.is_some() => "Waiting for connection".to_owned(),
         (_, JobStatus::Waiting) => "Waiting".to_owned(),
         (Stage::Fetch, JobStatus::Running) => match job.download.and_then(|d| d.percent()) {
@@ -229,7 +230,9 @@ pub fn render_job_progress(job: &Job, cx: &Context<Workspace>) -> AnyElement {
 /// after a failed publish.
 pub fn reviewable(job: &Job) -> bool {
     (job.stage == Stage::Review && job.status == JobStatus::ReadyForReview)
-        || (job.stage == Stage::Publish && job.status == JobStatus::Failed)
+        || (job.stage == Stage::Publish
+            && job.status == JobStatus::Failed
+            && job.uploaded.is_none())
 }
 
 /// The Details panel for one Job. At Review: the preview, the editable

@@ -7,10 +7,13 @@ use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
 use crate::{
     FacebookModel, Failure, HistoryEntry, Job, JobId, JobStatus, Language, Notice, Page, PageId,
-    PostType, PublishReport, PublishRequest, PublishStep, Publisher, PublisherErrorKind, Secrets,
-    Stage, Store, VideoInfo, VideoRef,
+    PostType, PublishErrorKind, PublishPhase, PublishReport, PublishRequest, PublishStep,
+    Publisher, PublisherErrorKind, Secrets, Stage, Store, Uploaded, VideoInfo, VideoRef,
 };
 use crate::{FailureCategory, StatsEvent, StatsEventKind};
+
+/// How long a rate-limited publish waits before it retries.
+pub const PUBLISH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What the app asks the core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +88,9 @@ pub enum Command {
     ConfirmCleanup,
     /// The Owner cancelled the cleanup.
     CancelCleanup,
+    /// The time an [`Event::RetryLater`] named has come: Jobs waiting for
+    /// it carry on.
+    RetryDue,
 }
 
 /// What changed after a [`Command`].
@@ -132,6 +138,11 @@ pub enum Event {
     LibraryFolderChanged(std::path::PathBuf),
     /// The Library has just gone over its size cap; an alert says so.
     LibraryOverCap,
+    /// A publish waits to retry: the app should send [`Command::RetryDue`]
+    /// at `at`.
+    RetryLater {
+        at: std::time::SystemTime,
+    },
 }
 
 /// A snapshot of everything the app renders.
@@ -183,6 +194,7 @@ impl ReadModel {
                 Some(banner) => banner.jobs.push(job.id),
                 None => banners.push(Banner {
                     kind: failure.fetch_kind(),
+                    publish_kind: failure.publish_kind(),
                     failure: failure.clone(),
                     jobs: vec![job.id],
                 }),
@@ -197,6 +209,8 @@ impl ReadModel {
 pub struct Banner {
     /// The Fetch failure category, when it's a Fetch failure.
     pub kind: Option<FetchErrorKind>,
+    /// The publish failure category, when it's a publish failure.
+    pub publish_kind: Option<PublishErrorKind>,
     /// The first Job's failure; the others differ only in their details.
     pub failure: Failure,
     /// The Jobs that failed this way, in Queue order.
@@ -228,6 +242,9 @@ pub struct Pipeline<S: Store> {
     clock: Box<dyn Clock>,
     /// When each running Job's Fetch or publish started, for Stats.
     started: std::collections::HashMap<JobId, std::time::SystemTime>,
+    /// The Job whose publish is checking whether its Reel was already
+    /// posted ([`PublishPhase::Recover`]).
+    recovering: Option<JobId>,
 }
 
 impl<S: Store> Pipeline<S> {
@@ -242,11 +259,17 @@ impl<S: Store> Pipeline<S> {
             if job.status != JobStatus::Running {
                 continue;
             }
-            if job.stage == Stage::Publish {
-                // It may or may not be on the Page: the Owner decides.
+            if job.stage == Stage::Publish
+                && matches!(job.uploaded, Some(Uploaded::PageVideo { .. }))
+            {
+                // The post may or may not have been made, and Facebook can't
+                // tell: the Owner decides.
                 job.status = JobStatus::Failed;
                 job.failure = Some(Failure::publish_interrupted());
+                job.uploaded = None;
             } else {
+                // Nothing posted yet starts over, and a Reel resumes from its
+                // upload: neither can post twice.
                 job.status = JobStatus::Waiting;
             }
         }
@@ -275,6 +298,7 @@ impl<S: Store> Pipeline<S> {
             library: None,
             clock: Box::new(SystemClock),
             started: std::collections::HashMap::new(),
+            recovering: None,
         })
     }
 
@@ -428,7 +452,12 @@ impl<S: Store> Pipeline<S> {
                 self.on_facebook(|fb, _, model| fb.connect(&redirect_uri, model))
             }
             Command::FinishFacebookLogin { redirect_url } => {
-                self.on_facebook(|fb, store, model| fb.finish_login(&redirect_url, store, model))
+                let mut events = self
+                    .on_facebook(|fb, store, model| fb.finish_login(&redirect_url, store, model));
+                if events.contains(&Event::FacebookConnected) {
+                    events.extend(self.retry_after_reconnect());
+                }
+                events
             }
             Command::CancelFacebookLogin => self.on_facebook(|fb, _, model| fb.cancel_login(model)),
             Command::RefreshPages => {
@@ -474,6 +503,7 @@ impl<S: Store> Pipeline<S> {
                 self.model.library.cleanup = None;
                 vec![Event::LibraryChanged]
             }
+            Command::RetryDue => Vec::new(),
         }
     }
 
@@ -510,14 +540,21 @@ impl<S: Store> Pipeline<S> {
         if queue.iter().any(|j| j.status == JobStatus::Running) {
             return Vec::new();
         }
-        let Some(index) = queue.iter().position(|j| j.status == JobStatus::Waiting) else {
+        let tools_ready = self.model.tools.ready() && !self.model.tools.is_running();
+        let (offline, now) = (self.model.offline, self.clock.now());
+        let can_start = |job: &Job| {
+            job.status == JobStatus::Waiting
+                && job.retry_at.is_none_or(|at| at <= now)
+                && match job.stage {
+                    Stage::Fetch => tools_ready && !offline,
+                    Stage::Publish => !offline,
+                    _ => true,
+                }
+        };
+        let Some(index) = queue.iter().position(can_start) else {
             return Vec::new();
         };
         let stage = queue[index].stage;
-        let tools_ready = self.model.tools.ready() && !self.model.tools.is_running();
-        if stage == Stage::Fetch && (!tools_ready || self.model.offline) {
-            return Vec::new();
-        }
         let job = &mut self.model.queue[index];
         let id = job.id;
         let request = match stage {
@@ -542,8 +579,12 @@ impl<S: Store> Pipeline<S> {
                 })
             }
             Stage::Review => return Vec::new(),
-            Stage::Publish => match self.publish_request(index) {
-                Ok(request) => Event::PublishRequested(request),
+            Stage::Publish => match self.publish_request(index, self.resume_phase(index)) {
+                Ok(request) => {
+                    let recovering = matches!(request.phase, PublishPhase::Recover(_));
+                    self.recovering = recovering.then_some(id);
+                    Event::PublishRequested(request)
+                }
                 Err(failure) => {
                     let mut events: Vec<Event> = self
                         .record_failure(index, FailureCategory::PublishNotReady)
@@ -562,6 +603,7 @@ impl<S: Store> Pipeline<S> {
         job.status = JobStatus::Running;
         job.failure = None;
         job.download = None;
+        job.retry_at = None;
         let mut events = vec![Event::JobChanged(id)];
         events.extend(self.save(index));
         events.push(request);
@@ -618,6 +660,11 @@ impl<S: Store> Pipeline<S> {
         job.status = JobStatus::Failed;
         job.download = None;
         job.failure = Some(failure.clone());
+        if matches!(job.uploaded, Some(Uploaded::PageVideo { .. })) {
+            // Not posted (or left to the Owner): a retry uploads it again. A
+            // Reel keeps its upload, since a retry can always resume it.
+            job.uploaded = None;
+        }
         let id = job.id;
         let mut events = vec![Event::JobChanged(id)];
         events.extend(self.save(index));
@@ -729,8 +776,9 @@ impl<S: Store> Pipeline<S> {
         let mut events = Vec::new();
         for index in 0..self.model.queue.len() {
             let job = &self.model.queue[index];
-            let offline =
-                job.failure.as_ref().and_then(Failure::fetch_kind) == Some(FetchErrorKind::Offline);
+            let failure = job.failure.as_ref();
+            let offline = failure.and_then(Failure::fetch_kind) == Some(FetchErrorKind::Offline)
+                || failure.and_then(Failure::publish_kind) == Some(PublishErrorKind::Offline);
             if job.status == JobStatus::Waiting && offline {
                 let id = job.id;
                 self.model.queue[index].failure = None;
@@ -855,7 +903,10 @@ impl<S: Store> Pipeline<S> {
         let index = self.job_index(id)?;
         let job = &self.model.queue[index];
         let at_review = job.stage == Stage::Review && job.status == JobStatus::ReadyForReview;
-        let publish_failed = job.stage == Stage::Publish && job.status == JobStatus::Failed;
+        // A Reel already uploaded may be posted: only Retry resumes it.
+        let publish_failed = job.stage == Stage::Publish
+            && job.status == JobStatus::Failed
+            && job.uploaded.is_none();
         (at_review || publish_failed).then_some(index)
     }
 
@@ -924,26 +975,59 @@ impl<S: Store> Pipeline<S> {
         events
     }
 
-    /// What to publish for the Job at `index`, which waits at Publish.
-    fn publish_request(&mut self, index: usize) -> Result<PublishRequest, Failure> {
+    /// How the Job at `index` carries on at Publish: from the start, or from
+    /// what it uploaded before.
+    fn resume_phase(&self, index: usize) -> PublishPhase {
+        match &self.model.queue[index].uploaded {
+            None => PublishPhase::Upload,
+            Some(Uploaded::Reel(session)) => PublishPhase::Recover(session.clone()),
+            Some(uploaded) => PublishPhase::Post(uploaded.clone()),
+        }
+    }
+
+    /// The `phase` to do next for the Job at `index`, which is at Publish.
+    fn publish_request(
+        &mut self,
+        index: usize,
+        phase: PublishPhase,
+    ) -> Result<PublishRequest, Failure> {
         let job = &self.model.queue[index];
         let (Some(page), Some(info)) = (job.page.clone(), job.info.clone()) else {
             return Err(Failure::no_page_chosen());
         };
         let id = job.id;
         let publish_at = job.publish_at;
-        let post_type = job
-            .post_plan()
-            .map_or(PostType::Reel, |plan| plan.post_type);
-        // It may have waited in the Queue until its time was too soon.
-        self.check_publish_time(index)?;
+        let post_type = match &phase {
+            PublishPhase::Upload => job
+                .post_plan()
+                .map_or(PostType::Reel, |plan| plan.post_type),
+            PublishPhase::Post(Uploaded::PageVideo { .. }) => PostType::PageVideo,
+            _ => PostType::Reel,
+        };
+        if self.model.facebook.account.is_none() {
+            let details = "No Facebook account is connected".to_owned();
+            let page_name = self.page_name(index);
+            return Err(Failure::publish(
+                &page_name,
+                PublishErrorKind::NotConnected,
+                details,
+            ));
+        }
+        // It may have waited in the Queue until its time was too soon. A
+        // Reel already posted keeps its time.
+        if !matches!(phase, PublishPhase::Recover(_)) {
+            self.check_publish_time(index)?;
+        }
         let Some(facebook) = &mut self.facebook else {
             return Err(Failure::facebook_unavailable());
         };
         let token = facebook.page_token(&page, &self.model)?;
         let uploader = match post_type {
             PostType::Reel => None,
-            PostType::PageVideo => Some(facebook.video_uploader()?),
+            PostType::PageVideo if phase == PublishPhase::Upload => {
+                Some(facebook.video_uploader()?)
+            }
+            PostType::PageVideo => None,
         };
         Ok(PublishRequest {
             job: id,
@@ -954,6 +1038,7 @@ impl<S: Store> Pipeline<S> {
             description: info.description,
             uploader,
             publish_at,
+            phase,
         })
     }
 
@@ -971,6 +1056,7 @@ impl<S: Store> Pipeline<S> {
                 vec![Event::JobChanged(report.job)]
             }
             PublishStep::Published(post) => self.published(index, post),
+            PublishStep::Uploaded(uploaded) => self.uploaded(index, uploaded),
             PublishStep::Failed(error)
                 if error.kind == PublisherErrorKind::ReelLimitReached
                     && !self.model.queue[index].reel_limit_reached =>
@@ -979,14 +1065,102 @@ impl<S: Store> Pipeline<S> {
             }
             PublishStep::Failed(error) => {
                 let page_name = self.page_name(index);
-                self.model.queue[index].upload = None;
+                let job = &mut self.model.queue[index];
+                job.upload = None;
+                let posting_page_video = matches!(job.uploaded, Some(Uploaded::PageVideo { .. }));
+                let kind = PublishErrorKind::from(error.kind);
+                if kind != PublishErrorKind::Offline && self.recovering != Some(job.id) {
+                    // Facebook answered with a refusal, so nothing was
+                    // posted: a retry can start over. (While recovering, the
+                    // error may be from asking whether it was posted.)
+                    job.uploaded = None;
+                }
                 let category = FailureCategory::of_publish(error.kind);
-                let mut events: Vec<Event> =
-                    self.record_failure(index, category).into_iter().collect();
-                events.extend(self.fail(index, Failure::publish_failed(&page_name, error)));
+                // Waiting for the connection isn't a failure, as with Fetch.
+                let mut events: Vec<Event> = match kind {
+                    PublishErrorKind::Offline if !posting_page_video => Vec::new(),
+                    _ => self.record_failure(index, category).into_iter().collect(),
+                };
+                events.extend(match kind {
+                    // The post may have gone through before the connection
+                    // dropped, and a Page Video can't be checked: the Owner
+                    // decides.
+                    PublishErrorKind::Offline if posting_page_video => {
+                        self.fail(index, Failure::post_unconfirmed(&page_name, error))
+                    }
+                    PublishErrorKind::Offline => {
+                        self.wait_for_connection(index, Failure::publish_failed(&page_name, error))
+                    }
+                    PublishErrorKind::RateLimited => {
+                        self.retry_later(index, Failure::publish_failed(&page_name, error))
+                    }
+                    _ => self.fail(index, Failure::publish_failed(&page_name, error)),
+                });
                 events
             }
         }
+    }
+
+    /// The Job at `index` uploaded its video. That is saved before anything
+    /// is posted, then the post is asked for.
+    fn uploaded(&mut self, index: usize, uploaded: Uploaded) -> Vec<Event> {
+        self.model.queue[index].uploaded = Some(uploaded.clone());
+        if let Err(error) = self.store.update_job(&self.model.queue[index]) {
+            // Posting now could post twice after a quit.
+            let mut events: Vec<Event> = self
+                .record_failure(index, FailureCategory::PublishNotReady)
+                .into_iter()
+                .collect();
+            events.extend(self.fail(index, Failure::job_not_saved(error)));
+            return events;
+        }
+        match self.publish_request(index, PublishPhase::Post(uploaded)) {
+            Ok(request) => vec![
+                Event::JobChanged(self.model.queue[index].id),
+                Event::PublishRequested(request),
+            ],
+            Err(failure) => {
+                let mut events: Vec<Event> = self
+                    .record_failure(index, FailureCategory::PublishNotReady)
+                    .into_iter()
+                    .collect();
+                events.extend(self.fail(index, failure));
+                events
+            }
+        }
+    }
+
+    /// Facebook asked to slow down: the Job at `index` waits, then retries.
+    fn retry_later(&mut self, index: usize, failure: Failure) -> Vec<Event> {
+        let at = self.clock.now() + PUBLISH_RETRY_DELAY;
+        let job = &mut self.model.queue[index];
+        job.status = JobStatus::Waiting;
+        job.failure = Some(failure.clone());
+        job.retry_at = Some(at);
+        if matches!(job.uploaded, Some(Uploaded::PageVideo { .. })) {
+            // Facebook refused the post, so it uploads again.
+            job.uploaded = None;
+        }
+        let id = job.id;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events.push(self.alert(failure));
+        events.push(Event::RetryLater { at });
+        events
+    }
+
+    /// Facebook is connected again: Jobs that failed to publish for want of
+    /// the connection retry.
+    fn retry_after_reconnect(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        for index in 0..self.model.queue.len() {
+            let job = &self.model.queue[index];
+            let kind = job.failure.as_ref().and_then(Failure::publish_kind);
+            if job.stage == Stage::Publish && kind.is_some_and(PublishErrorKind::needs_reconnect) {
+                events.extend(self.retry(index));
+            }
+        }
+        events
     }
 
     /// Facebook refused the Job at `index` as a Reel because its Page reached
@@ -996,12 +1170,14 @@ impl<S: Store> Pipeline<S> {
         let job = &mut self.model.queue[index];
         job.reel_limit_reached = true;
         job.upload = None;
+        // Facebook refused the Reel, so it was never posted.
+        job.uploaded = None;
         let id = job.id;
         let mut events = vec![
             self.notify(Notice::ReelLimitReached { page_name }),
             Event::JobChanged(id),
         ];
-        match self.publish_request(index) {
+        match self.publish_request(index, PublishPhase::Upload) {
             Ok(request) => events.push(Event::PublishRequested(request)),
             Err(failure) => {
                 events.extend(self.record_failure(index, FailureCategory::PublishNotReady));
@@ -1028,6 +1204,7 @@ impl<S: Store> Pipeline<S> {
         job.status = JobStatus::Published;
         job.upload = None;
         job.failure = None;
+        job.uploaded = None;
         job.post = Some(post.clone());
         let id = job.id;
         let entry = HistoryEntry {

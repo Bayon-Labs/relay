@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use vidpipe_core::{
     HistoryEntry, Job, JobId, JobStatus, PageId, PostType, PublishedPost, Stage, Store,
-    UploadProgress, VideoRef,
+    UploadProgress, UploadSession, Uploaded, VideoRef,
 };
 use vidpipe_store_sqlite::SqliteStore;
 
@@ -128,4 +128,39 @@ fn a_scheduled_time_and_a_scheduled_post_survive_a_reopen() {
 
     assert_eq!(reopened.load_queue().unwrap(), vec![job]);
     assert_eq!(reopened.load_history().unwrap(), vec![entry]);
+}
+
+#[test]
+fn an_upload_not_yet_posted_survives_a_reopen_until_it_is_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vidpipe.sqlite3");
+    let reel = Job::new(JobId(1), VideoRef::VideoId("1".into()), "https://t/1");
+    let video = Job::new(JobId(2), VideoRef::VideoId("2".into()), "https://t/2");
+    let mut store = SqliteStore::open(&path).unwrap();
+    store.append_jobs(&[reel.clone(), video.clone()]).unwrap();
+    let mut reel = Job {
+        stage: Stage::Publish,
+        status: JobStatus::Running,
+        uploaded: Some(Uploaded::Reel(UploadSession {
+            video_id: "900".into(),
+            upload_url: "https://rupload.facebook.com/video-upload/v27.0/900".into(),
+        })),
+        ..reel
+    };
+    let video = Job {
+        uploaded: Some(Uploaded::PageVideo {
+            file_handle: "4:aGFuZGxl".into(),
+        }),
+        ..video
+    };
+    store.update_job(&reel).unwrap();
+    store.update_job(&video).unwrap();
+
+    let saved = SqliteStore::open(&path).unwrap().load_queue().unwrap();
+    assert_eq!(saved, vec![reel.clone(), video]);
+
+    reel.uploaded = None;
+    store.update_job(&reel).unwrap();
+    let saved = SqliteStore::open(&path).unwrap().load_queue().unwrap();
+    assert_eq!(saved[0].uploaded, None);
 }

@@ -40,10 +40,11 @@ pub use library::{
     LibraryModel, LibrarySettings, human_size,
 };
 pub use notice::Notice;
-pub use pipeline::{Banner, Command, Event, Pipeline, ReadModel};
+pub use pipeline::{Banner, Command, Event, PUBLISH_RETRY_DELAY, Pipeline, ReadModel};
 pub use publish::{
-    HistoryEntry, PostType, PostedVideo, PublishReport, PublishRequest, PublishStep, PublishedPost,
-    UploadProgress, UploadSession, VideoUploader, run_publish,
+    HistoryEntry, PostType, PostedVideo, PublishErrorKind, PublishPhase, PublishReport,
+    PublishRequest, PublishStep, PublishedPost, UploadProgress, UploadSession, Uploaded,
+    VideoUploader, run_publish,
 };
 pub use publisher::{
     FacebookApp, ListedPage, LoginRequest, PageToken, Publisher, PublisherError,
