@@ -13,6 +13,7 @@ mod job;
 mod link;
 mod notice;
 mod pipeline;
+mod publish;
 mod publisher;
 mod secrets;
 mod store;
@@ -30,6 +31,10 @@ pub use fetch::{
 pub use job::{Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
 pub use notice::Notice;
 pub use pipeline::{Banner, Command, Event, Pipeline, ReadModel};
+pub use publish::{
+    HistoryEntry, PostType, PublishReport, PublishRequest, PublishStep, PublishedPost,
+    UploadProgress, UploadSession, run_publish,
+};
 pub use publisher::{
     FacebookApp, ListedPage, LoginRequest, PageToken, Publisher, PublisherError,
     PublisherErrorKind, UserToken,

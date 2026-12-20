@@ -1,4 +1,4 @@
-use crate::{FacebookRecord, Job};
+use crate::{FacebookRecord, HistoryEntry, Job};
 
 /// Persists the Queue. Implemented by the SQLite adapter, and by
 /// [`crate::fakes::InMemoryStore`] in tests.
@@ -11,9 +11,14 @@ pub trait Store: Send {
     fn load_facebook(&mut self) -> Result<FacebookRecord, StoreError>;
     /// Replaces the saved Facebook connection, all or none.
     fn save_facebook(&mut self, record: &FacebookRecord) -> Result<(), StoreError>;
-    /// Saves a Job's video, Stage, status, fetched info and failure, at every
-    /// Stage change. Download progress isn't saved.
+    /// Saves a Job's video, Stage, status, fetched info (with the edited
+    /// Description), chosen Page, post and failure, at every change. Download
+    /// and upload progress aren't saved.
     fn update_job(&mut self, job: &Job) -> Result<(), StoreError>;
+    /// History, oldest first.
+    fn load_history(&mut self) -> Result<Vec<HistoryEntry>, StoreError>;
+    /// Adds a finished Job to History.
+    fn append_history(&mut self, entry: &HistoryEntry) -> Result<(), StoreError>;
 }
 
 /// A Store failure, carrying the raw error for "Show details". The core turns

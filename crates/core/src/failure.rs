@@ -260,6 +260,54 @@ impl Failure {
         }
     }
 
+    /// Publishing to `page_name` failed; the cause and action follow the kind.
+    pub(crate) fn publish_failed(page_name: &str, error: PublisherError) -> Self {
+        Self {
+            title: format!("Couldn't publish to {page_name}"),
+            ..Self::from_publisher(error)
+        }
+    }
+
+    pub(crate) fn publish_interrupted() -> Self {
+        Self {
+            title: "Publishing was interrupted".into(),
+            cause: "vidpipe quit while the video was being published, so it may not be on \
+                    your Page."
+                .into(),
+            action: "Check your Page, then click Retry to publish again".into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn no_page_chosen() -> Self {
+        Self {
+            title: "Choose a Page first".into(),
+            cause: "This Job has no Page to publish to, and no Default Page is set.".into(),
+            action: "Choose a Page for this Job, then click Publish".into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn history_not_saved(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't save to History".into(),
+            cause: "The video was published, but vidpipe couldn't write it to History on \
+                    your Mac. The disk may be full or not writable."
+                .into(),
+            action: "Free up some disk space. The post link is still on the Job".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn history_not_loaded(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't load History".into(),
+            cause: "vidpipe couldn't read its saved History from your Mac.".into(),
+            action: "Quit and reopen vidpipe. If it keeps happening, check Show details".into(),
+            details: error.details,
+        }
+    }
+
     pub(crate) fn facebook_not_connected() -> Self {
         Self {
             title: "Facebook isn't connected".into(),

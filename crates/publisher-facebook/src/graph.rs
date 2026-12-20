@@ -1,15 +1,19 @@
 //! The Graph API calls behind the Publisher port.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use ureq::Agent;
+use ureq::http::Response;
 use ureq::tls::{RootCerts, TlsConfig};
+use ureq::{Agent, Body, SendBody};
 use url::Url;
 use vidpipe_core::{
     FacebookAccount, FacebookApp, ListedPage, LoginRequest, PageId, PageToken, Publisher,
-    PublisherError, PublisherErrorKind, UserToken,
+    PublisherError, PublisherErrorKind, UploadProgress, UploadSession, UserToken,
 };
 
 /// The Graph API version every call uses.
@@ -80,57 +84,88 @@ impl GraphPublisher {
         for (key, value) in query {
             request = request.query(*key, *value);
         }
-        let mut response = request.call().map_err(|error| {
+        decode(&format!("GET {endpoint}"), request.call(), secrets, context)
+    }
+}
+
+/// Decodes a Graph API (or rupload) response to `call`, such as
+/// `GET /me`. `secrets` are scrubbed from any error details.
+fn decode<T: for<'de> Deserialize<'de>>(
+    call: &str,
+    result: Result<Response<Body>, ureq::Error>,
+    secrets: &[&str],
+    context: Context,
+) -> Result<T, PublisherError> {
+    let mut response = result.map_err(|error| {
+        PublisherError::new(
+            PublisherErrorKind::Network,
+            redact(&format!("{call}: {error}"), secrets),
+        )
+    })?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_to_string().map_err(|error| {
+        PublisherError::new(
+            PublisherErrorKind::Network,
+            redact(&format!("{call}: reading the response: {error}"), secrets),
+        )
+    })?;
+    if (200..300).contains(&status) {
+        return serde_json::from_str(&body).map_err(|error| {
             PublisherError::new(
-                PublisherErrorKind::Network,
-                redact(&format!("GET {endpoint}: {error}"), secrets),
-            )
-        })?;
-        let status = response.status().as_u16();
-        let body = response.body_mut().read_to_string().map_err(|error| {
-            PublisherError::new(
-                PublisherErrorKind::Network,
+                PublisherErrorKind::Other,
                 redact(
-                    &format!("GET {endpoint}: reading the response: {error}"),
+                    &format!("{call}: unexpected response ({error}): {body}"),
                     secrets,
                 ),
             )
-        })?;
-        if (200..300).contains(&status) {
-            return serde_json::from_str(&body).map_err(|error| {
-                PublisherError::new(
-                    PublisherErrorKind::Other,
-                    redact(
-                        &format!("GET {endpoint}: unexpected response ({error}): {body}"),
-                        secrets,
-                    ),
-                )
+        });
+    }
+    let error = match serde_json::from_str::<GraphErrorBody>(&body) {
+        Ok(GraphErrorBody { error }) => PublisherError::new(
+            classify(&error, context),
+            format!(
+                "{call}: HTTP {status}, Graph API error {}{} ({}): {} [fbtrace_id {}]",
+                error.code,
+                error
+                    .error_subcode
+                    .map(|s| format!("/{s}"))
+                    .unwrap_or_default(),
+                error.kind,
+                error.message,
+                error.fbtrace_id,
+            ),
+        ),
+        // rupload answers with `debug_info` instead.
+        Err(_) => PublisherError::new(
+            PublisherErrorKind::Other,
+            format!("{call}: HTTP {status}: {body}"),
+        ),
+    };
+    Err(PublisherError::new(
+        error.kind,
+        redact(&error.details, secrets),
+    ))
+}
+
+/// Reads a file, reporting how many of its bytes have been read in all.
+struct Counted<'a> {
+    file: File,
+    sent: u64,
+    total: u64,
+    progress: &'a mut dyn FnMut(UploadProgress),
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if n > 0 {
+            self.sent += n as u64;
+            (self.progress)(UploadProgress {
+                sent: self.sent,
+                total: self.total,
             });
         }
-        let error = match serde_json::from_str::<GraphErrorBody>(&body) {
-            Ok(GraphErrorBody { error }) => PublisherError::new(
-                classify(&error, context),
-                format!(
-                    "GET {endpoint}: HTTP {status}, Graph API error {}{} ({}): {} [fbtrace_id {}]",
-                    error.code,
-                    error
-                        .error_subcode
-                        .map(|s| format!("/{s}"))
-                        .unwrap_or_default(),
-                    error.kind,
-                    error.message,
-                    error.fbtrace_id,
-                ),
-            ),
-            Err(_) => PublisherError::new(
-                PublisherErrorKind::Other,
-                format!("GET {endpoint}: HTTP {status}: {body}"),
-            ),
-        };
-        Err(PublisherError::new(
-            error.kind,
-            redact(&error.details, secrets),
-        ))
+        Ok(n)
     }
 }
 
@@ -233,6 +268,144 @@ impl Publisher for GraphPublisher {
             }
         }
     }
+
+    fn start_reel(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+    ) -> Result<UploadSession, PublisherError> {
+        let path = format!("/{}/video_reels", page.0);
+        let body = serde_json::json!({ "upload_phase": "start", "access_token": token.0 });
+        let result = self
+            .agent
+            .post(&format!("{}{path}", self.graph_url))
+            .content_type("application/json")
+            .send(body.to_string());
+        let started: StartedReel = decode(
+            &format!("POST {path} (start)"),
+            result,
+            &[&token.0],
+            Context::Other,
+        )?;
+        Ok(UploadSession {
+            video_id: started.video_id,
+            upload_url: started.upload_url,
+        })
+    }
+
+    fn upload_video(
+        &mut self,
+        session: &UploadSession,
+        token: &PageToken,
+        file: &Path,
+        offset: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+    ) -> Result<(), PublisherError> {
+        let call = format!("POST {}", endpoint_name(&session.upload_url));
+        let unreadable = |error: std::io::Error| {
+            PublisherError::new(
+                PublisherErrorKind::Other,
+                format!("{call}: reading {}: {error}", file.display()),
+            )
+        };
+        let mut opened = File::open(file).map_err(unreadable)?;
+        let total = opened.metadata().map_err(unreadable)?.len();
+        let offset = offset.min(total);
+        opened.seek(SeekFrom::Start(offset)).map_err(unreadable)?;
+        let mut body = Counted {
+            file: opened,
+            sent: offset,
+            total,
+            progress,
+        };
+        let result = self
+            .agent
+            .post(&session.upload_url)
+            .header("Authorization", &format!("OAuth {}", token.0))
+            .header("offset", &offset.to_string())
+            .header("file_size", &total.to_string())
+            .header("Content-Length", &(total - offset).to_string())
+            .content_type("application/octet-stream")
+            .config()
+            // A large video takes longer than other calls' 30 seconds.
+            .timeout_global(None)
+            .build()
+            .send(SendBody::from_reader(&mut body));
+        let done: Success = decode(&call, result, &[&token.0], Context::Other)?;
+        if !done.success {
+            return Err(PublisherError::new(
+                PublisherErrorKind::Other,
+                format!("{call}: Facebook didn't confirm the upload"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish_reel(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+        session: &UploadSession,
+        description: &str,
+    ) -> Result<String, PublisherError> {
+        let path = format!("/{}/video_reels", page.0);
+        let result = self
+            .agent
+            .post(&format!("{}{path}", self.graph_url))
+            .query("access_token", &token.0)
+            .query("video_id", &session.video_id)
+            .query("upload_phase", "finish")
+            .query("video_state", "PUBLISHED")
+            .query("description", description)
+            .send_empty();
+        let done: Success = decode(
+            &format!("POST {path} (finish)"),
+            result,
+            &[&token.0],
+            Context::Other,
+        )?;
+        if !done.success {
+            return Err(PublisherError::new(
+                PublisherErrorKind::Other,
+                format!("POST {path} (finish): Facebook didn't confirm the Reel was published"),
+            ));
+        }
+        // The Reel is up; if its permalink can't be read yet, its address is
+        // still known.
+        let fallback = format!("https://www.facebook.com/reel/{}", session.video_id);
+        let permalink = self
+            .get::<Permalink>(
+                &format!("{}/{}", self.graph_url, session.video_id),
+                &[("fields", "permalink_url"), ("access_token", &token.0)],
+                &[&token.0],
+                Context::Other,
+            )
+            .ok()
+            .and_then(|p| p.permalink_url)
+            .filter(|url| !url.is_empty());
+        Ok(match permalink {
+            Some(url) if url.starts_with('/') => format!("https://www.facebook.com{url}"),
+            Some(url) => url,
+            None => fallback,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct StartedReel {
+    video_id: String,
+    upload_url: String,
+}
+
+#[derive(Deserialize)]
+struct Success {
+    #[serde(default)]
+    success: bool,
+}
+
+#[derive(Deserialize)]
+struct Permalink {
+    permalink_url: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

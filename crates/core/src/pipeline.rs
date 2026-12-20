@@ -1,11 +1,12 @@
-use crate::facebook::Facebook;
+use crate::facebook::{Facebook, publishable_page};
 use crate::fetch::{FetchErrorKind, FetchReport, FetchRequest, FetchStep, FetchedVideo};
 use crate::link::{FoundLink, find_links};
 use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
 use crate::{
-    FacebookModel, Failure, Job, JobId, JobStatus, Language, Notice, PageId, Publisher, Secrets,
-    Stage, Store, VideoInfo, VideoRef,
+    FacebookModel, Failure, HistoryEntry, Job, JobId, JobStatus, Language, Notice, Page, PageId,
+    PostType, PublishReport, PublishRequest, PublishStep, Publisher, Secrets, Stage, Store,
+    VideoInfo, VideoRef,
 };
 
 /// What the app asks the core to do.
@@ -48,6 +49,16 @@ pub enum Command {
     /// The connection is back after [`Event::ConnectionLost`]: Jobs waiting
     /// for it carry on.
     ConnectionRestored,
+    /// The Owner edited a Job's Description at Review.
+    EditDescription { job: JobId, description: String },
+    /// The Owner chose the Page a Job publishes to, at Review.
+    ChoosePage { job: JobId, page: PageId },
+    /// The Owner pressed Publish at Review. Nothing is published without it.
+    Publish(JobId),
+    /// Progress from the publish the app is doing on a background task.
+    RecordPublish(PublishReport),
+    /// The Owner clicked a published Job's post link.
+    OpenPost(JobId),
 }
 
 /// What changed after a [`Command`].
@@ -84,6 +95,11 @@ pub enum Event {
     /// watch for the connection to return, then send
     /// [`Command::ConnectionRestored`].
     ConnectionLost,
+    /// The app should do this publish with [`crate::run_publish`] on a
+    /// background task, feeding its reports back with [`Command::RecordPublish`].
+    PublishRequested(PublishRequest),
+    /// A Job is published and written to History.
+    Published(JobId),
 }
 
 /// A snapshot of everything the app renders.
@@ -101,9 +117,18 @@ pub struct ReadModel {
     pub facebook: FacebookModel,
     /// A fetch found the connection down; fetching waits until it's back.
     pub offline: bool,
+    /// Every finished Job, oldest first.
+    pub history: Vec<HistoryEntry>,
 }
 
 impl ReadModel {
+    /// The Page `job` publishes to: the one chosen at Review, else the
+    /// Default Page.
+    pub fn target_page(&self, job: &Job) -> Option<&Page> {
+        let id = job.page.as_ref().or(self.facebook.default_page.as_ref())?;
+        self.facebook.pages.iter().find(|p| p.id == *id)
+    }
+
     /// One banner per way Jobs have failed, in Queue order: Jobs that failed
     /// the same way share a banner instead of repeating the error.
     pub fn banners(&self) -> Vec<Banner> {
@@ -170,8 +195,16 @@ impl<S: Store> Pipeline<S> {
     /// again: the last finished Stage is what was saved.
     pub fn open(mut store: S) -> Result<Self, Failure> {
         let mut queue = store.load_queue().map_err(Failure::queue_not_loaded)?;
+        let history = store.load_history().map_err(Failure::history_not_loaded)?;
         for job in &mut queue {
-            if job.status == JobStatus::Running {
+            if job.status != JobStatus::Running {
+                continue;
+            }
+            if job.stage == Stage::Publish {
+                // It may or may not be on the Page: the Owner decides.
+                job.status = JobStatus::Failed;
+                job.failure = Some(Failure::publish_interrupted());
+            } else {
                 job.status = JobStatus::Waiting;
             }
         }
@@ -185,6 +218,7 @@ impl<S: Store> Pipeline<S> {
                 tools: ToolsStatus::default(),
                 facebook: FacebookModel::default(),
                 offline: false,
+                history,
             },
             next_id,
             facebook: None,
@@ -265,6 +299,20 @@ impl<S: Store> Pipeline<S> {
             Command::RetryJob(id) => self.retry_job(id),
             Command::UpdateToolsAndRetry => self.update_tools_and_retry(),
             Command::ConnectionRestored => self.connection_restored(),
+            Command::EditDescription { job, description } => {
+                self.edit_description(job, description)
+            }
+            Command::ChoosePage { job, page } => self.choose_page(job, page),
+            Command::Publish(job) => self.publish(job),
+            Command::RecordPublish(report) => self.record_publish(report),
+            Command::OpenPost(job) => self
+                .job_index(job)
+                .and_then(|i| self.model.queue[i].post.as_ref())
+                .map(|post| Event::OpenBrowser {
+                    url: post.link.clone(),
+                })
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -307,7 +355,12 @@ impl<S: Store> Pipeline<S> {
                 })
             }
             Stage::Review => return Vec::new(),
+            Stage::Publish => match self.publish_request(index) {
+                Ok(request) => Event::PublishRequested(request),
+                Err(failure) => return self.fail(index, failure),
+            },
         };
+        let job = &mut self.model.queue[index];
         job.status = JobStatus::Running;
         job.failure = None;
         job.download = None;
@@ -339,7 +392,7 @@ impl<S: Store> Pipeline<S> {
         let next = match job.stage {
             Stage::Fetch => Stage::Transform(0),
             Stage::Transform(i) => Stage::Transform(i + 1),
-            Stage::Review => Stage::Review,
+            Stage::Review | Stage::Publish => job.stage,
         };
         job.stage = match next {
             Stage::Transform(i) if i >= transforms => Stage::Review,
@@ -576,6 +629,155 @@ impl<S: Store> Pipeline<S> {
             return events;
         }
         self.model.queue.extend(jobs);
+        events
+    }
+
+    /// The Job at `index` is at Review, or failed to publish, so the Owner
+    /// can still change it.
+    fn reviewable(&self, id: JobId) -> Option<usize> {
+        let index = self.job_index(id)?;
+        let job = &self.model.queue[index];
+        let at_review = job.stage == Stage::Review && job.status == JobStatus::ReadyForReview;
+        let publish_failed = job.stage == Stage::Publish && job.status == JobStatus::Failed;
+        (at_review || publish_failed).then_some(index)
+    }
+
+    fn edit_description(&mut self, id: JobId, description: String) -> Vec<Event> {
+        let Some(index) = self.reviewable(id) else {
+            return Vec::new();
+        };
+        let Some(info) = &mut self.model.queue[index].info else {
+            return Vec::new();
+        };
+        info.description = description;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events
+    }
+
+    fn choose_page(&mut self, id: JobId, page: PageId) -> Vec<Event> {
+        let Some(index) = self.reviewable(id) else {
+            return Vec::new();
+        };
+        if let Err(failure) = publishable_page(&page, &self.model) {
+            return vec![self.alert(failure)];
+        }
+        self.model.queue[index].page = Some(page);
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events
+    }
+
+    /// The Owner pressed Publish: the Job waits its turn to publish to its
+    /// Page, which must be one the Owner can publish to.
+    fn publish(&mut self, id: JobId) -> Vec<Event> {
+        let Some(index) = self.reviewable(id) else {
+            return Vec::new();
+        };
+        let job = &self.model.queue[index];
+        let page = job
+            .page
+            .clone()
+            .or_else(|| self.model.facebook.default_page.clone());
+        let checked = match &page {
+            _ if self.model.facebook.account.is_none() => Err(Failure::facebook_not_connected()),
+            None => Err(Failure::no_page_chosen()),
+            Some(page) => publishable_page(page, &self.model).map(|_| ()),
+        };
+        if let Err(failure) = checked {
+            return vec![self.alert(failure)];
+        }
+        let job = &mut self.model.queue[index];
+        job.page = page;
+        job.stage = Stage::Publish;
+        job.status = JobStatus::Waiting;
+        job.failure = None;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events
+    }
+
+    /// What to publish for the Job at `index`, which waits at Publish.
+    fn publish_request(&mut self, index: usize) -> Result<PublishRequest, Failure> {
+        let job = &self.model.queue[index];
+        let (Some(page), Some(info)) = (job.page.clone(), job.info.clone()) else {
+            return Err(Failure::no_page_chosen());
+        };
+        let id = job.id;
+        let token = match &mut self.facebook {
+            Some(facebook) => facebook.page_token(&page, &self.model)?,
+            None => return Err(Failure::facebook_unavailable()),
+        };
+        Ok(PublishRequest {
+            job: id,
+            page,
+            token,
+            post_type: PostType::Reel,
+            file: info.file,
+            description: info.description,
+        })
+    }
+
+    fn record_publish(&mut self, report: PublishReport) -> Vec<Event> {
+        let Some(index) = self.running(report.job) else {
+            return Vec::new();
+        };
+        if self.model.queue[index].stage != Stage::Publish {
+            return Vec::new();
+        }
+        match report.step {
+            PublishStep::Started(_) => Vec::new(),
+            PublishStep::Progress(progress) => {
+                self.model.queue[index].upload = Some(progress);
+                vec![Event::JobChanged(report.job)]
+            }
+            PublishStep::Published(post) => self.published(index, post),
+            PublishStep::Failed(error) => {
+                let page_name = self.page_name(index);
+                self.model.queue[index].upload = None;
+                self.fail(index, Failure::publish_failed(&page_name, error))
+            }
+        }
+    }
+
+    /// The name of the Page the Job at `index` publishes to.
+    fn page_name(&self, index: usize) -> String {
+        let job = &self.model.queue[index];
+        match (self.model.target_page(job), &job.page) {
+            (Some(page), _) => page.name.clone(),
+            (None, Some(id)) => id.0.clone(),
+            (None, None) => "your Page".to_owned(),
+        }
+    }
+
+    /// The Job at `index` is on its Page: it's done, and goes into History.
+    fn published(&mut self, index: usize, post: crate::PublishedPost) -> Vec<Event> {
+        let page_name = self.page_name(index);
+        let job = &mut self.model.queue[index];
+        job.status = JobStatus::Published;
+        job.upload = None;
+        job.failure = None;
+        job.post = Some(post.clone());
+        let id = job.id;
+        let entry = HistoryEntry {
+            job: id,
+            video_id: job
+                .info
+                .as_ref()
+                .map(|i| i.video_id.clone())
+                .unwrap_or_default(),
+            source_url: job.source_url.clone(),
+            page: job.page.clone().unwrap_or(PageId(String::new())),
+            page_name,
+            post,
+        };
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        match self.store.append_history(&entry) {
+            Ok(()) => self.model.history.push(entry),
+            Err(error) => events.push(self.alert(Failure::history_not_saved(error))),
+        }
+        events.push(Event::Published(id));
         events
     }
 

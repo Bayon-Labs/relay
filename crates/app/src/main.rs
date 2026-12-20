@@ -35,7 +35,11 @@ fn main() {
             let pipeline = open_pipeline().map(|p| p.with_transforms(names));
             let tools = ManagedTools::new(support_dir());
             let fetcher = YtDlpFetcher::with_tools(&tools, library_dir());
-            let jobs = JobWorker::new(Box::new(fetcher), transforms);
+            let jobs = JobWorker::new(
+                Box::new(fetcher),
+                transforms,
+                Box::new(GraphPublisher::new()),
+            );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,

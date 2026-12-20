@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::Failure;
 use crate::fetch::FetchProgress;
+use crate::{Failure, PageId, PublishedPost, UploadProgress};
 
 /// Identifies a [`Job`] for its whole life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -26,6 +26,8 @@ pub enum Stage {
     /// The Transform at this index in the Pipeline's ordered list.
     Transform(usize),
     Review,
+    /// After the Owner pressed Publish at Review.
+    Publish,
 }
 
 /// Where a [`Job`] stands in its current [`Stage`].
@@ -39,6 +41,8 @@ pub enum JobStatus {
     ReadyForReview,
     /// Its Stage failed; the Job's `failure` says why.
     Failed,
+    /// Done: published to its Page; the Job's `post` says where.
+    Published,
 }
 
 /// A video's language, as far as vidpipe can tell from its Description.
@@ -126,6 +130,12 @@ pub struct Job {
     pub failure: Option<Failure>,
     /// Download progress while Fetch is running. Never saved.
     pub download: Option<FetchProgress>,
+    /// The Page the Owner chose at Review; `None` means the Default Page.
+    pub page: Option<PageId>,
+    /// Upload progress while publishing. Never saved.
+    pub upload: Option<UploadProgress>,
+    /// Set once published.
+    pub post: Option<PublishedPost>,
 }
 
 impl Job {
@@ -140,6 +150,9 @@ impl Job {
             info: None,
             failure: None,
             download: None,
+            page: None,
+            upload: None,
+            post: None,
         }
     }
 }

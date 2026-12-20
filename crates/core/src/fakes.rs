@@ -1,16 +1,17 @@
 //! In-memory fakes of the core's ports, for tests.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::{
     Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
-    FetchProgress, FetchedVideo, Fetcher, InstalledTool, Job, ListedPage, LoginRequest, PageId,
-    PageToken, Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError,
-    Store, StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager, Transform, TransformError,
-    TransformInput, TransformOutput, TransformProgress, UserToken,
+    FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, ListedPage,
+    LoginRequest, PageId, PageToken, Publisher, PublisherError, PublisherErrorKind, SecretKey,
+    Secrets, SecretsError, Store, StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager,
+    Transform, TransformError, TransformInput, TransformOutput, TransformProgress, UploadProgress,
+    UploadSession, UserToken,
 };
 
 /// A [`Store`] that keeps the Queue in memory.
@@ -26,6 +27,7 @@ pub struct InMemoryStore {
 struct State {
     queue: Vec<Job>,
     facebook: FacebookRecord,
+    history: Vec<HistoryEntry>,
     read_error: Option<String>,
     write_error: Option<String>,
 }
@@ -87,8 +89,26 @@ impl Store for InMemoryStore {
         };
         *saved = Job {
             download: None,
+            upload: None,
             ..job.clone()
         };
+        Ok(())
+    }
+
+    fn load_history(&mut self) -> Result<Vec<HistoryEntry>, StoreError> {
+        let state = self.state.lock().unwrap();
+        if let Some(details) = &state.read_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        Ok(state.history.clone())
+    }
+
+    fn append_history(&mut self, entry: &HistoryEntry) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        state.history.push(entry.clone());
         Ok(())
     }
 }
@@ -170,6 +190,9 @@ pub enum PublisherStep {
     ExchangeForLongLived,
     Account,
     Pages,
+    StartReel,
+    UploadVideo,
+    FinishReel,
 }
 
 #[derive(Debug, Default)]
@@ -179,6 +202,8 @@ struct PublisherState {
     account: Option<FacebookAccount>,
     pages: Vec<ListedPage>,
     failures: Vec<(PublisherStep, PublisherError)>,
+    publish_calls: Vec<String>,
+    reels: u32,
 }
 
 impl FakePublisher {
@@ -198,6 +223,12 @@ impl FakePublisher {
     /// Makes the next call of `step` fail with `error`.
     pub fn fail_next(&self, step: PublisherStep, error: PublisherError) {
         self.state.lock().unwrap().failures.push((step, error));
+    }
+
+    /// The publishing calls made so far, such as `start 1`,
+    /// `upload reel-1 from 0` and `finish reel-1 <description>`.
+    pub fn publish_calls(&self) -> Vec<String> {
+        self.state.lock().unwrap().publish_calls.clone()
     }
 
     /// A Page the Owner can create content on, with token `page-token-<id>`.
@@ -225,6 +256,15 @@ impl PublisherState {
             Some(index) => Err(self.failures.remove(index).1),
             None => Ok(()),
         }
+    }
+}
+
+/// Like the Graph API, only the Page's own token is accepted for it.
+fn check_page_token(page: &PageId, token: &PageToken) -> Result<(), PublisherError> {
+    if token.0 == format!("page-token-{}", page.0) {
+        Ok(())
+    } else {
+        Err(invalid_token("Invalid OAuth access token."))
     }
 }
 
@@ -294,6 +334,72 @@ impl Publisher for FakePublisher {
             return Err(invalid_token("Invalid OAuth access token."));
         }
         Ok(state.pages.clone())
+    }
+
+    fn start_reel(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+    ) -> Result<UploadSession, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        state.publish_calls.push(format!("start {}", page.0));
+        state.take_failure(PublisherStep::StartReel)?;
+        check_page_token(page, token)?;
+        state.reels += 1;
+        let video_id = format!("reel-{}", state.reels);
+        Ok(UploadSession {
+            upload_url: format!("https://rupload.facebook.com/video-upload/{video_id}"),
+            video_id,
+        })
+    }
+
+    /// Sends the file in two halves, from `offset`.
+    fn upload_video(
+        &mut self,
+        session: &UploadSession,
+        _token: &PageToken,
+        file: &Path,
+        offset: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+    ) -> Result<(), PublisherError> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let call = format!("upload {} from {offset}", session.video_id);
+            state.publish_calls.push(call);
+            state.take_failure(PublisherStep::UploadVideo)?;
+        }
+        let total = std::fs::metadata(file)
+            .map_err(|e| {
+                PublisherError::new(
+                    PublisherErrorKind::Other,
+                    format!("{}: {e}", file.display()),
+                )
+            })?
+            .len();
+        progress(UploadProgress {
+            sent: offset.max(total / 2),
+            total,
+        });
+        progress(UploadProgress { sent: total, total });
+        Ok(())
+    }
+
+    fn finish_reel(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+        session: &UploadSession,
+        description: &str,
+    ) -> Result<String, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        let call = format!("finish {} {description}", session.video_id);
+        state.publish_calls.push(call);
+        state.take_failure(PublisherStep::FinishReel)?;
+        check_page_token(page, token)?;
+        Ok(format!(
+            "https://www.facebook.com/reel/{}",
+            session.video_id
+        ))
     }
 }
 

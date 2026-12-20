@@ -3,11 +3,11 @@
 //! the add-links command.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::Paste;
+use gpui_component::input::{InputEvent, Paste, TextareaState};
 use gpui_component::notification::Notification;
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_component::{ActiveTheme as _, IconName, StyledExt as _, WindowExt as _, h_flex, v_flex};
@@ -22,7 +22,8 @@ use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_store_sqlite::SqliteStore;
 
 use crate::job_view::{
-    JobWorker, render_job_details, render_job_progress, stage_and_status, video_label,
+    JobWorker, render_job_details, render_job_progress, render_publish_controls, reviewable,
+    stage_and_status, video_label,
 };
 use crate::menus::{Minimize, Zoom};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
@@ -77,6 +78,8 @@ pub struct Workspace {
     /// The Job shown in the Details panel. Without one, the first Job at
     /// Review is shown.
     selected: Option<JobId>,
+    /// The Description editor of the Job at Review in the Details panel.
+    description: Option<(JobId, Entity<TextareaState>, Subscription)>,
 }
 
 impl Workspace {
@@ -103,6 +106,7 @@ impl Workspace {
             facebook_settings,
             jobs,
             selected: None,
+            description: None,
         };
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
@@ -128,6 +132,8 @@ impl Workspace {
             Event::FetchRequested(request) => self.jobs.fetch(request, cx),
             Event::TransformRequested(request) => self.jobs.transform(request, cx),
             Event::ConnectionLost => watch_connection(cx),
+            Event::PublishRequested(request) => self.jobs.publish(request, cx),
+            Event::OpenBrowser { url } => cx.open_url(&url),
             _ => {}
         }
     }
@@ -275,13 +281,62 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Keeps a Description editor for the shown Job while it's at Review.
+    /// Every edit is sent to the core, which saves it.
+    fn sync_description_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self
+            .pipeline
+            .as_ref()
+            .ok()
+            .and_then(|p| self.shown_job(p.read_model()))
+            .filter(|job| reviewable(job))
+            .and_then(|job| Some((job.id, job.info.as_ref()?.description.clone())));
+        let Some((id, text)) = shown else {
+            self.description = None;
+            return;
+        };
+        if matches!(&self.description, Some((editing, _, _)) if *editing == id) {
+            return;
+        }
+        let state = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 10)
+                .default_value(text)
+        });
+        let subscription = cx.subscribe_in(
+            &state,
+            window,
+            move |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let description = state.read(cx).value().to_string();
+                    this.send(
+                        Command::EditDescription {
+                            job: id,
+                            description,
+                        },
+                        cx,
+                    );
+                }
+            },
+        );
+        self.description = Some((id, state, subscription));
+    }
+}
+
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_description_editor(window, cx);
         let model = self.pipeline.as_ref().ok().map(|p| p.read_model());
         let center = self.render_center(model, cx);
-        let details = match model.and_then(|m| self.shown_job(m)) {
-            Some(job) => render_job_details(job, cx),
+        let editor = self.description.as_ref().map(|(_, state, _)| state);
+        let details = match model.and_then(|m| Some((m, self.shown_job(m)?))) {
+            Some((model, job)) => render_job_details(job, model, editor, cx),
             None => placeholder("Select a Job.", cx),
+        };
+        let post_options = match model.and_then(|m| Some((m, self.shown_job(m)?))) {
+            Some((model, job)) if reviewable(job) => render_publish_controls(job, model, cx),
+            _ => placeholder("Page and schedule appear at Review.", cx),
         };
         let bottom = self.render_bottom(cx);
         h_flex()
@@ -306,15 +361,11 @@ impl Render for Workspace {
                                 .border_color(cx.theme().border)
                                 .child(panel("Details", details, cx).flex_1())
                                 .child(
-                                    panel(
-                                        "Post options",
-                                        placeholder("Page and schedule appear at Review.", cx),
-                                        cx,
-                                    )
-                                    .h(px(140.))
-                                    .flex_none()
-                                    .border_t_1()
-                                    .border_color(cx.theme().border),
+                                    panel("Post options", post_options, cx)
+                                        .h(px(170.))
+                                        .flex_none()
+                                        .border_t_1()
+                                        .border_color(cx.theme().border),
                                 ),
                         ),
                     )

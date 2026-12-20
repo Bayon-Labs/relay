@@ -3,8 +3,8 @@
 use url::Url;
 
 use crate::{
-    Event, FacebookApp, Failure, ListedPage, Notice, Publisher, PublisherError, PublisherErrorKind,
-    ReadModel, SecretKey, Secrets, Store, UserToken,
+    Event, FacebookApp, Failure, ListedPage, Notice, PageToken, Publisher, PublisherError,
+    PublisherErrorKind, ReadModel, SecretKey, Secrets, Store, UserToken,
 };
 
 /// Identifies a Facebook Page.
@@ -410,6 +410,24 @@ impl Facebook {
         Ok(notices)
     }
 
+    /// The Page token to publish to `page` with, or why it can't be
+    /// published to.
+    pub(crate) fn page_token(
+        &mut self,
+        page: &PageId,
+        model: &ReadModel,
+    ) -> Result<PageToken, Failure> {
+        let listed = publishable_page(page, model)?;
+        let token = self
+            .secrets
+            .read(&SecretKey::PageToken(page.clone()))
+            .map_err(Failure::keychain_not_read)?;
+        let reason = PageAvailability::NoPageToken.reason().unwrap_or_default();
+        token
+            .map(PageToken)
+            .ok_or_else(|| Failure::page_unavailable(&listed.name, reason))
+    }
+
     /// The saved developer app, or why it can't be used.
     fn app(&mut self) -> Result<FacebookApp, Failure> {
         let id = self
@@ -425,6 +443,23 @@ impl Facebook {
             _ => Err(Failure::app_not_set_up()),
         }
     }
+}
+
+/// The listed Page `page`, if the Owner can publish to it.
+pub(crate) fn publishable_page<'a>(
+    page: &PageId,
+    model: &'a ReadModel,
+) -> Result<&'a Page, Failure> {
+    if model.facebook.account.is_none() {
+        return Err(Failure::facebook_not_connected());
+    }
+    let Some(listed) = model.facebook.pages.iter().find(|p| p.id == *page) else {
+        return Err(Failure::page_not_listed());
+    };
+    if let Some(reason) = listed.availability.reason() {
+        return Err(Failure::page_unavailable(&listed.name, reason));
+    }
+    Ok(listed)
 }
 
 fn with_notices(mut events: Vec<Event>, notices: Vec<Notice>, model: &mut ReadModel) -> Vec<Event> {

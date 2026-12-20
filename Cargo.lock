@@ -6734,6 +6734,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tiny_http",
  "ureq",
  "url",

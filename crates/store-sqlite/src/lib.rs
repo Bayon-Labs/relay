@@ -4,12 +4,13 @@
 //! with SQLite's `user_version`; add a step to [`MIGRATIONS`] to change it.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use vidpipe_core::{
-    FacebookAccount, FacebookRecord, Failure, Job, JobId, JobStatus, Language, Page,
-    PageAvailability, PageId, Stage, Store, StoreError, VideoInfo, VideoRef,
+    FacebookAccount, FacebookRecord, Failure, HistoryEntry, Job, JobId, JobStatus, Language, Page,
+    PageAvailability, PageId, PostType, PublishedPost, Stage, Store, StoreError, VideoInfo,
+    VideoRef,
 };
 
 /// Schema migrations, applied in order. Index + 1 is the `user_version`.
@@ -51,12 +52,32 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE jobs ADD COLUMN failure_cause    TEXT;
      ALTER TABLE jobs ADD COLUMN failure_action   TEXT;
      ALTER TABLE jobs ADD COLUMN failure_details  TEXT;",
+    // 4, Publish (#7): the Page chosen at Review, the post once published,
+    // and History. Times are milliseconds since the Unix epoch.
+    "ALTER TABLE jobs ADD COLUMN page_id           TEXT;
+     ALTER TABLE jobs ADD COLUMN post_type         TEXT;
+     ALTER TABLE jobs ADD COLUMN post_video_id     TEXT;
+     ALTER TABLE jobs ADD COLUMN post_link         TEXT;
+     ALTER TABLE jobs ADD COLUMN post_published_ms INTEGER;
+     CREATE TABLE history (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id        INTEGER NOT NULL,
+        video_id      TEXT    NOT NULL,
+        source_url    TEXT    NOT NULL,
+        page_id       TEXT    NOT NULL,
+        page_name     TEXT    NOT NULL,
+        post_type     TEXT    NOT NULL,
+        post_video_id TEXT    NOT NULL,
+        post_link     TEXT    NOT NULL,
+        published_ms  INTEGER NOT NULL
+     );",
 ];
 
 const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
     info_video_id, info_author, info_description, info_duration_ms, info_width, info_height,
     info_size, info_language, info_file, info_poster,
-    failure_title, failure_cause, failure_action, failure_details";
+    failure_title, failure_cause, failure_action, failure_details,
+    page_id, post_type, post_video_id, post_link, post_published_ms";
 
 pub struct SqliteStore {
     conn: Connection,
@@ -95,6 +116,72 @@ impl Store for SqliteStore {
         rows.map(|row| row.map_err(raw)?.into_job()).collect()
     }
 
+    fn load_history(&mut self) -> Result<Vec<HistoryEntry>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT job_id, video_id, source_url, page_id, page_name, post_type,
+                        post_video_id, post_link, published_ms
+                 FROM history ORDER BY id",
+            )
+            .map_err(raw)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(raw)?;
+        rows.map(|row| {
+            let (job, video_id, source_url, page, page_name, post_type, post_video_id, link, ms) =
+                row.map_err(raw)?;
+            Ok(HistoryEntry {
+                job: JobId(job as u64),
+                video_id,
+                source_url,
+                page: PageId(page),
+                page_name,
+                post: PublishedPost {
+                    post_type: post_type_from_column(&post_type)?,
+                    video_id: post_video_id,
+                    link,
+                    published_at: time_from_column(ms),
+                },
+            })
+        })
+        .collect()
+    }
+
+    fn append_history(&mut self, entry: &HistoryEntry) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO history (job_id, video_id, source_url, page_id, page_name,
+                    post_type, post_video_id, post_link, published_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.job.0 as i64,
+                    entry.video_id,
+                    entry.source_url,
+                    entry.page.0,
+                    entry.page_name,
+                    post_type_to_column(entry.post.post_type),
+                    entry.post.video_id,
+                    entry.post.link,
+                    time_to_column(entry.post.published_at),
+                ],
+            )
+            .map_err(raw)?;
+        Ok(())
+    }
+
     fn update_job(&mut self, job: &Job) -> Result<(), StoreError> {
         let (video_kind, video) = video_to_columns(&job.video);
         let info = job.info.as_ref();
@@ -107,7 +194,8 @@ impl Store for SqliteStore {
                     info_duration_ms = ?9, info_width = ?10, info_height = ?11, info_size = ?12,
                     info_language = ?13, info_file = ?14, info_poster = ?15,
                     failure_title = ?16, failure_cause = ?17, failure_action = ?18,
-                    failure_details = ?19
+                    failure_details = ?19, page_id = ?20, post_type = ?21,
+                    post_video_id = ?22, post_link = ?23, post_published_ms = ?24
                  WHERE id = ?1",
                 params![
                     job.id.0 as i64,
@@ -130,6 +218,11 @@ impl Store for SqliteStore {
                     failure.map(|f| &f.cause),
                     failure.map(|f| &f.action),
                     failure.map(|f| &f.details),
+                    job.page.as_ref().map(|p| &p.0),
+                    job.post.as_ref().map(|p| post_type_to_column(p.post_type)),
+                    job.post.as_ref().map(|p| &p.video_id),
+                    job.post.as_ref().map(|p| &p.link),
+                    job.post.as_ref().map(|p| time_to_column(p.published_at)),
                 ],
             )
             .map_err(raw)?;
@@ -309,6 +402,11 @@ struct SavedJob {
     failure_cause: Option<String>,
     failure_action: Option<String>,
     failure_details: Option<String>,
+    page_id: Option<String>,
+    post_type: Option<String>,
+    post_video_id: Option<String>,
+    post_link: Option<String>,
+    post_published_ms: Option<i64>,
 }
 
 impl SavedJob {
@@ -335,6 +433,11 @@ impl SavedJob {
             failure_cause: row.get(17)?,
             failure_action: row.get(18)?,
             failure_details: row.get(19)?,
+            page_id: row.get(20)?,
+            post_type: row.get(21)?,
+            post_video_id: row.get(22)?,
+            post_link: row.get(23)?,
+            post_published_ms: row.get(24)?,
         })
     }
 
@@ -369,6 +472,16 @@ impl SavedJob {
         job.status = status_from_column(&self.status)?;
         job.info = info;
         job.failure = failure;
+        job.page = self.page_id.map(PageId);
+        job.post = match (self.post_type, self.post_link) {
+            (Some(post_type), Some(link)) => Some(PublishedPost {
+                post_type: post_type_from_column(&post_type)?,
+                video_id: self.post_video_id.unwrap_or_default(),
+                link,
+                published_at: time_from_column(self.post_published_ms.unwrap_or(0)),
+            }),
+            _ => None,
+        };
         Ok(job)
     }
 }
@@ -378,6 +491,7 @@ fn stage_to_column(stage: Stage) -> String {
         Stage::Fetch => "fetch".to_owned(),
         Stage::Transform(index) => format!("transform:{index}"),
         Stage::Review => "review".to_owned(),
+        Stage::Publish => "publish".to_owned(),
     }
 }
 
@@ -385,6 +499,7 @@ fn stage_from_column(value: &str) -> Result<Stage, StoreError> {
     match value {
         "fetch" => Ok(Stage::Fetch),
         "review" => Ok(Stage::Review),
+        "publish" => Ok(Stage::Publish),
         other => other
             .strip_prefix("transform:")
             .and_then(|index| index.parse().ok())
@@ -399,6 +514,7 @@ fn status_to_column(status: JobStatus) -> &'static str {
         JobStatus::Running => "running",
         JobStatus::ReadyForReview => "ready_for_review",
         JobStatus::Failed => "failed",
+        JobStatus::Published => "published",
     }
 }
 
@@ -408,8 +524,31 @@ fn status_from_column(value: &str) -> Result<JobStatus, StoreError> {
         "running" => Ok(JobStatus::Running),
         "ready_for_review" => Ok(JobStatus::ReadyForReview),
         "failed" => Ok(JobStatus::Failed),
+        "published" => Ok(JobStatus::Published),
         other => Err(corrupt("status", other)),
     }
+}
+
+fn post_type_to_column(post_type: PostType) -> &'static str {
+    match post_type {
+        PostType::Reel => "reel",
+    }
+}
+
+fn post_type_from_column(value: &str) -> Result<PostType, StoreError> {
+    match value {
+        "reel" => Ok(PostType::Reel),
+        other => Err(corrupt("post_type", other)),
+    }
+}
+
+fn time_to_column(time: SystemTime) -> i64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn time_from_column(ms: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
 fn availability_to_column(availability: PageAvailability) -> &'static str {

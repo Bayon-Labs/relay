@@ -1,0 +1,67 @@
+//! Contract tests for the SQLite Store: what publishing relies on.
+
+use std::time::{Duration, SystemTime};
+
+use vidpipe_core::{
+    HistoryEntry, Job, JobId, JobStatus, PageId, PostType, PublishedPost, Stage, Store,
+    UploadProgress, VideoRef,
+};
+use vidpipe_store_sqlite::SqliteStore;
+
+fn post(video_id: &str) -> PublishedPost {
+    PublishedPost {
+        post_type: PostType::Reel,
+        video_id: video_id.into(),
+        link: format!("https://www.facebook.com/reel/{video_id}"),
+        published_at: SystemTime::UNIX_EPOCH + Duration::from_millis(1_766_000_000_123),
+    }
+}
+
+#[test]
+fn the_chosen_page_and_the_post_survive_a_reopen_but_upload_progress_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vidpipe.sqlite3");
+    let mut job = Job::new(JobId(1), VideoRef::VideoId("1".into()), "https://t/1");
+    SqliteStore::open(&path)
+        .unwrap()
+        .append_jobs(&[job.clone()])
+        .unwrap();
+    job.stage = Stage::Publish;
+    job.status = JobStatus::Published;
+    job.page = Some(PageId("42".into()));
+    job.post = Some(post("900"));
+    job.upload = Some(UploadProgress { sent: 1, total: 2 });
+    SqliteStore::open(&path).unwrap().update_job(&job).unwrap();
+
+    let saved = SqliteStore::open(&path).unwrap().load_queue().unwrap();
+
+    assert_eq!(
+        saved,
+        vec![Job {
+            upload: None,
+            ..job
+        }]
+    );
+}
+
+#[test]
+fn history_entries_are_restored_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vidpipe.sqlite3");
+    let entry = |job: u64, video_id: &str| HistoryEntry {
+        job: JobId(job),
+        video_id: format!("tiktok-{job}"),
+        source_url: format!("https://www.tiktok.com/@a/video/{job}"),
+        page: PageId("42".into()),
+        page_name: "Cats".into(),
+        post: post(video_id),
+    };
+    let mut store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.load_history().unwrap(), vec![]);
+    store.append_history(&entry(2, "900")).unwrap();
+    store.append_history(&entry(1, "901")).unwrap();
+
+    let history = SqliteStore::open(&path).unwrap().load_history().unwrap();
+
+    assert_eq!(history, vec![entry(2, "900"), entry(1, "901")]);
+}

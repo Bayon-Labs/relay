@@ -1,4 +1,6 @@
-use crate::{FacebookAccount, PageId};
+use std::path::Path;
+
+use crate::{FacebookAccount, PageId, UploadProgress, UploadSession};
 
 /// Talks to Facebook. Implemented by the Graph API adapter, and by
 /// [`crate::fakes::FakePublisher`] in tests.
@@ -33,6 +35,34 @@ pub trait Publisher: Send {
     /// Every Page the account has a role on, with the Owner's tasks on it and
     /// its Page token. From a long-lived user token, Page tokens don't expire.
     fn pages(&mut self, user_token: &UserToken) -> Result<Vec<ListedPage>, PublisherError>;
+
+    /// Publishing a Reel, phase 1: opens an upload session on `page`.
+    fn start_reel(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+    ) -> Result<UploadSession, PublisherError>;
+
+    /// Phase 2: sends `file` to the session, from byte `offset` (0 for a new
+    /// upload, or where an interrupted one stopped), reporting progress.
+    fn upload_video(
+        &mut self,
+        session: &UploadSession,
+        token: &PageToken,
+        file: &Path,
+        offset: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+    ) -> Result<(), PublisherError>;
+
+    /// Phase 3: publishes the uploaded Reel with its Description, and
+    /// returns the post's link.
+    fn finish_reel(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+        session: &UploadSession,
+        description: &str,
+    ) -> Result<String, PublisherError>;
 }
 
 /// The Owner's own Facebook developer app.

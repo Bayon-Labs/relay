@@ -13,6 +13,9 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
+    /// Header names in lower case.
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
     /// The fake's own base URL, for `paging.next` links.
     pub base_url: String,
 }
@@ -34,12 +37,26 @@ impl FakeGraph {
         let own_base_url = base_url.clone();
         let handler: Arc<Handler> = Arc::new(handler);
         thread::spawn(move || {
-            for request in server.incoming_requests() {
+            for mut request in server.incoming_requests() {
+                let mut body = Vec::new();
+                let _ = std::io::Read::read_to_end(request.as_reader(), &mut body);
+                let headers = request
+                    .headers()
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.field.as_str().as_str().to_ascii_lowercase(),
+                            h.value.as_str().to_owned(),
+                        )
+                    })
+                    .collect();
                 let url = url::Url::parse(&format!("http://fake{}", request.url())).unwrap();
                 let recorded_request = Request {
                     method: request.method().to_string(),
                     path: url.path().to_owned(),
                     query: url.query_pairs().into_owned().collect(),
+                    headers,
+                    body,
                     base_url: own_base_url.clone(),
                 };
                 recorded.lock().unwrap().push(recorded_request.clone());
@@ -53,6 +70,12 @@ impl FakeGraph {
             }
         });
         Self { base_url, requests }
+    }
+
+    /// The server's address without the Graph API version, like
+    /// `http://127.0.0.1:1234`, standing in for rupload.facebook.com.
+    pub fn origin(&self) -> String {
+        self.base_url.trim_end_matches("/v27.0").to_owned()
     }
 
     pub fn requests(&self) -> Vec<Request> {

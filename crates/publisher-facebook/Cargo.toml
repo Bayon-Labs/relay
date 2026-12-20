@@ -18,3 +18,4 @@ getrandom = "0.3"
 
 [dev-dependencies]
 tiny_http = "0.12"
+tempfile.workspace = true
