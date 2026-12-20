@@ -12,9 +12,11 @@ use gpui_component::notification::Notification;
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_component::{ActiveTheme as _, IconName, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use vidpipe_core::{Command, Event, Failure, Job, JobStatus, Pipeline, ReadModel, Stage, VideoRef};
+use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_store_sqlite::SqliteStore;
 
 use crate::menus::{Minimize, Zoom};
+use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -56,22 +58,42 @@ pub struct Workspace {
     pipeline: Result<Pipeline<SqliteStore>, Failure>,
     section: Section,
     focus_handle: FocusHandle,
+    tools: ToolsWorker,
 }
 
 impl Workspace {
     pub fn new(
         pipeline: Result<Pipeline<SqliteStore>, Failure>,
+        tools: ManagedTools,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         // Keep focus inside the window so ⌘V reaches this view.
         window.focus(&focus_handle, cx);
-        Self {
+        let mut this = Self {
             pipeline,
             section: Section::Queue,
             focus_handle,
+            tools: ToolsWorker::new(tools),
+        };
+        // Install missing tools and check for updates on every launch.
+        this.send(Command::CheckTools, cx);
+        this
+    }
+
+    /// Sends a command that needs no window, and starts any tools run it asks
+    /// for. Failures land in the log through the read model's alerts.
+    pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        let Ok(pipeline) = &mut self.pipeline else {
+            return;
+        };
+        for event in pipeline.execute(command) {
+            if let Event::ToolsRunRequested(run) = event {
+                self.tools.clone().start(run, cx);
+            }
         }
+        cx.notify();
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -91,6 +113,7 @@ impl Workspace {
                     Notification::error(failure.cause.clone()).title(failure.title.clone()),
                     cx,
                 ),
+                Event::ToolsRunRequested(_) | Event::ToolsChanged => {}
             }
         }
         cx.notify();
@@ -119,11 +142,13 @@ impl Workspace {
                 .children(model.queue.iter().map(|job| render_job(job, cx)))
                 .into_any_element(),
             (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
+            (Section::Settings, Some(model)) => render_tools_settings(&model.tools, cx),
             (_, Some(_)) => placeholder("Nothing here yet.", cx),
             (_, None) => placeholder("vidpipe couldn't start. See the log below.", cx),
         };
         panel(self.section.label(), body, cx)
             .flex_1()
+            .min_w_0()
             .into_any_element()
     }
 
@@ -149,12 +174,20 @@ impl Workspace {
             .h(px(180.))
             .border_t_1()
             .border_color(cx.theme().border)
-            .child(panel("Log", log, cx).flex_1())
+            .child(panel("Log", log, cx).flex_1().min_w_0())
             .child(
-                panel("Progress", placeholder("Nothing running.", cx), cx)
-                    .w(px(320.))
-                    .border_l_1()
-                    .border_color(cx.theme().border),
+                panel(
+                    "Progress",
+                    self.pipeline
+                        .as_ref()
+                        .ok()
+                        .and_then(|p| render_tools_progress(&p.read_model().tools, cx))
+                        .unwrap_or_else(|| placeholder("Nothing running.", cx)),
+                    cx,
+                )
+                .w(px(320.))
+                .border_l_1()
+                .border_color(cx.theme().border),
             )
             .into_any_element()
     }
@@ -176,6 +209,7 @@ impl Render for Workspace {
             .child(
                 v_flex()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .child(
                         h_flex().flex_1().min_h_0().child(center).child(

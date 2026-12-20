@@ -1,4 +1,5 @@
 use crate::link::{FoundLink, find_links};
+use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::{Failure, Job, JobId, JobStatus, Notice, Stage, Store};
 
 /// What the app asks the core to do.
@@ -6,6 +7,14 @@ use crate::{Failure, Job, JobId, JobStatus, Notice, Stage, Store};
 pub enum Command {
     /// The Owner pasted text; every TikTok link in it becomes a waiting Job.
     AddLinks { text: String },
+    /// On launch: install any missing tools and check for updates.
+    CheckTools,
+    /// The Owner pressed Update tools.
+    UpdateTools,
+    /// The Owner pressed Retry on a tools failure.
+    RetryTools,
+    /// Progress from the tools run the app is doing on a background task.
+    RecordTools(ToolsReport),
 }
 
 /// What changed after a [`Command`].
@@ -14,6 +23,11 @@ pub enum Event {
     JobAdded(JobId),
     Notice(Notice),
     Failed(Failure),
+    /// The app should do this tools run with [`crate::run_tools`] on a
+    /// background task, feeding its reports back with [`Command::RecordTools`].
+    ToolsRunRequested(ToolsRun),
+    /// The tools status in the read model changed.
+    ToolsChanged,
 }
 
 /// A snapshot of everything the app renders.
@@ -25,6 +39,8 @@ pub struct ReadModel {
     pub notices: Vec<Notice>,
     /// Failures for the Owner to act on, oldest first.
     pub alerts: Vec<Failure>,
+    /// The managed download tools (yt-dlp and ffmpeg).
+    pub tools: ToolsStatus,
 }
 
 /// The pipeline core. Send it [`Command`]s with [`Pipeline::execute`], which
@@ -46,6 +62,7 @@ impl<S: Store> Pipeline<S> {
                 queue,
                 notices: Vec::new(),
                 alerts: Vec::new(),
+                tools: ToolsStatus::default(),
             },
             next_id,
         })
@@ -58,6 +75,30 @@ impl<S: Store> Pipeline<S> {
     pub fn execute(&mut self, command: Command) -> Vec<Event> {
         match command {
             Command::AddLinks { text } => self.add_links(&text),
+            Command::CheckTools => self.start_tools(ToolsRun::Launch),
+            Command::UpdateTools => self.start_tools(ToolsRun::Update),
+            Command::RetryTools => match self.model.tools.retry_run() {
+                Some(run) => self.start_tools(run),
+                None => Vec::new(),
+            },
+            Command::RecordTools(report) => self.record_tools(report),
+        }
+    }
+
+    fn start_tools(&mut self, run: ToolsRun) -> Vec<Event> {
+        if !self.model.tools.start(run) {
+            return Vec::new();
+        }
+        vec![Event::ToolsRunRequested(run)]
+    }
+
+    fn record_tools(&mut self, report: ToolsReport) -> Vec<Event> {
+        match self.model.tools.record(report) {
+            Some(failure) => {
+                self.model.alerts.push(failure.clone());
+                vec![Event::ToolsChanged, Event::Failed(failure)]
+            }
+            None => vec![Event::ToolsChanged],
         }
     }
 

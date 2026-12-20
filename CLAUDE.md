@@ -36,6 +36,7 @@ Later adapters go in sibling crates named after their port: `crates/fetcher-ytdl
 - Typecheck: `cargo check --workspace`
 - Test everything: `cargo test --workspace`
 - One test file: `cargo test -p vidpipe-core --test add_links`
+- Real tool downloads (network, ignored by default): `cargo test -p vidpipe-fetcher-ytdlp --test real_tools -- --ignored`
 - Lint: `cargo clippy --workspace --all-targets` and `cargo fmt --all`
 - Run the app (macOS): `cargo run -p vidpipe-app`
 

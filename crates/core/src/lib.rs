@@ -12,9 +12,14 @@ mod link;
 mod notice;
 mod pipeline;
 mod store;
+mod tools;
 
 pub use failure::Failure;
 pub use job::{Job, JobId, JobStatus, Stage, VideoRef};
 pub use notice::Notice;
 pub use pipeline::{Command, Event, Pipeline, ReadModel};
 pub use store::{Store, StoreError};
+pub use tools::{
+    Download, FailedStep, InstalledTool, Tool, ToolActivity, ToolStatus, ToolsError,
+    ToolsErrorKind, ToolsManager, ToolsReport, ToolsRun, ToolsStatus, run_tools,
+};

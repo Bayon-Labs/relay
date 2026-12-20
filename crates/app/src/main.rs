@@ -2,6 +2,7 @@
 //! commands; all domain behaviour lives in `vidpipe-core`.
 
 mod menus;
+mod tools_view;
 mod workspace;
 
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme};
 use vidpipe_core::{Failure, Pipeline};
+use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_store_sqlite::SqliteStore;
 
 use crate::workspace::Workspace;
@@ -22,6 +24,7 @@ fn main() {
             cx.activate(true);
 
             let pipeline = open_pipeline();
+            let tools = ManagedTools::new(support_dir());
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -39,7 +42,7 @@ fn main() {
                         Theme::sync_system_appearance(Some(window), cx)
                     })
                     .detach();
-                let workspace = cx.new(|cx| Workspace::new(pipeline, window, cx));
+                let workspace = cx.new(|cx| Workspace::new(pipeline, tools, window, cx));
                 cx.new(|cx| Root::new(workspace, window, cx))
             })
             .detach_and_log_err(cx);
@@ -62,10 +65,16 @@ fn open_pipeline() -> Result<Pipeline<SqliteStore>, Failure> {
 
 /// `~/Library/Application Support/vidpipe/vidpipe.sqlite3` on macOS.
 fn database_path() -> PathBuf {
+    support_dir().join("vidpipe.sqlite3")
+}
+
+/// `~/Library/Application Support/vidpipe` on macOS. The managed tools live
+/// in its `tools` folder.
+fn support_dir() -> PathBuf {
     let dir = dirs::data_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("vidpipe");
     // If this fails, opening the database fails too and says why.
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("vidpipe.sqlite3")
+    dir
 }
