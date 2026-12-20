@@ -61,5 +61,5 @@ One step of a **Job**: Fetch, then any **Transforms**, then **Review**, then Pub
 _Avoid_: Phase, step
 
 **Transform**:
-A **Stage** that changes the video between Fetch and **Review**, such as a future dub. v1 has none.
+A **Stage** between Fetch and **Review** that adapts the video or its **Description** for the **Page**'s Khmer-speaking audience, such as a dub or a translation.
 _Avoid_: Filter, plugin, processor
