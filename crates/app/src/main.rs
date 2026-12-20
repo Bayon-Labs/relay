@@ -3,13 +3,14 @@
 
 mod job_view;
 mod menus;
+mod theme;
 mod tools_view;
 mod workspace;
 
 use std::path::PathBuf;
 
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::Root;
 use vidpipe_core::{Failure, Pipeline, Tool, Transform};
 use vidpipe_fetcher_ytdlp::fetch::{FetchStopper, YtDlpFetcher};
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
@@ -68,8 +69,8 @@ fn main() {
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| {
-                // vidpipe is dark mode only, whatever the system appearance is.
-                Theme::change(ThemeMode::Dark, Some(window), cx);
+                // vidpipe is dark mode only (dark grey), whatever the system appearance is.
+                theme::apply(window, cx);
                 let workspace = cx.new(|cx| Workspace::new(pipeline, tools, jobs, window, cx));
                 cx.new(|cx| Root::new(workspace, window, cx))
             })
