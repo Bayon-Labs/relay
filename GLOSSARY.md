@@ -23,3 +23,27 @@ _Avoid_: Short, story
 **Page Video**:
 A regular video post on a **Page**, used when a video doesn't meet the **Reel** limits.
 _Avoid_: Post, feed video
+
+**Description**:
+The text of a TikTok post, hashtags included, carried over as the text of the **Reel** or **Page Video**.
+_Avoid_: Caption (reserved for on-screen subtitles), title
+
+**Job**:
+One TikTok video's trip from a pasted link to a published **Reel** or **Page Video**. Jobs wait in the **Queue**.
+_Avoid_: Task, item, upload
+
+**Queue**:
+The ordered list of **Jobs**, processed one at a time.
+_Avoid_: Batch, list
+
+**Review**:
+The stop in a **Job** where the **Owner** previews the video, edits the **Description**, and confirms the **Page** before publishing.
+_Avoid_: Approval, draft
+
+**Default Page**:
+The **Page** a new **Job** targets unless the **Owner** changes it during **Review**.
+_Avoid_: Main page, primary page
+
+**Short Drama**:
+TikTok's separate episode format for drama series. It's not supported yet and is planned as its own feature.
+_Avoid_: Series, episode (when meaning ordinary videos)
