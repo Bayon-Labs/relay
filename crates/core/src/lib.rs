@@ -20,6 +20,7 @@ mod publisher;
 mod reel;
 mod schedule;
 mod secrets;
+mod stats;
 mod store;
 mod tools;
 mod transform;
@@ -54,6 +55,10 @@ pub use schedule::{
     SystemClock, UPLOAD_ALLOWANCE,
 };
 pub use secrets::{SecretKey, Secrets, SecretsError};
+pub use stats::{
+    FailureCategory, FailureCount, LibraryUsagePoint, Stats, StatsBucket, StatsEvent,
+    StatsEventKind, StatsPeriod,
+};
 pub use store::{Store, StoreError};
 pub use tools::{
     Download, FailedStep, InstalledTool, Tool, ToolActivity, ToolStatus, ToolsError,

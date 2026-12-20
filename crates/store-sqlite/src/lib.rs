@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use vidpipe_core::FailureCategory;
 use vidpipe_core::{
     FacebookAccount, FacebookRecord, Failure, HistoryEntry, Job, JobId, JobStatus, Language,
-    LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Stage, Store,
-    StoreError, VideoInfo, VideoRef,
+    LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Stage, StatsEvent,
+    StatsEventKind, Store, StoreError, VideoInfo, VideoRef,
 };
 
 /// Schema migrations, applied in order. Index + 1 is the `user_version`.
@@ -82,6 +83,18 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE jobs ADD COLUMN publish_at_ms  INTEGER;
      ALTER TABLE jobs ADD COLUMN post_scheduled INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE history ADD COLUMN scheduled   INTEGER NOT NULL DEFAULT 0;",
+    // 7, Stats (#13): what happened in the pipeline, for the Stats view.
+    // `kind` says which other columns are set; durations are milliseconds.
+    "CREATE TABLE stats_events (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        at_ms       INTEGER NOT NULL,
+        kind        TEXT    NOT NULL,
+        job_id      INTEGER,
+        post_type   TEXT,
+        duration_ms INTEGER,
+        category    TEXT,
+        bytes       INTEGER
+     );",
 ];
 
 const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
@@ -294,6 +307,117 @@ impl Store for SqliteStore {
             }
         }
         tx.commit().map_err(raw)
+    }
+
+    fn load_stats_events(&mut self) -> Result<Vec<StatsEvent>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT at_ms, kind, job_id, post_type, duration_ms, category, bytes
+                 FROM stats_events ORDER BY id",
+            )
+            .map_err(raw)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                ))
+            })
+            .map_err(raw)?;
+        rows.map(|row| {
+            let (at, kind, job, post_type, duration, category, bytes) = row.map_err(raw)?;
+            let job = JobId(job.unwrap_or(0) as u64);
+            let duration = Duration::from_millis(duration.unwrap_or(0).max(0) as u64);
+            let kind = match kind.as_str() {
+                "fetched" => StatsEventKind::Fetched {
+                    job,
+                    download: duration,
+                },
+                "published" => StatsEventKind::Published {
+                    job,
+                    post_type: post_type_from_column(post_type.as_deref().unwrap_or(""))?,
+                    upload: duration,
+                },
+                "scheduled" => StatsEventKind::Scheduled { job },
+                "failed" => {
+                    let code = category.unwrap_or_default();
+                    StatsEventKind::Failed {
+                        job,
+                        category: FailureCategory::from_code(&code)
+                            .ok_or_else(|| corrupt("category", &code))?,
+                    }
+                }
+                "library_measured" => StatsEventKind::LibraryMeasured {
+                    bytes: bytes.unwrap_or(0).max(0) as u64,
+                },
+                other => return Err(corrupt("kind", other)),
+            };
+            Ok(StatsEvent {
+                at: time_from_column(at),
+                kind,
+            })
+        })
+        .collect()
+    }
+
+    fn append_stats_event(&mut self, event: &StatsEvent) -> Result<(), StoreError> {
+        let millis = |d: Duration| d.as_millis().min(i64::MAX as u128) as i64;
+        let (kind, job, post_type, duration, category, bytes) = match &event.kind {
+            StatsEventKind::Fetched { job, download } => (
+                "fetched",
+                Some(job),
+                None,
+                Some(millis(*download)),
+                None,
+                None,
+            ),
+            StatsEventKind::Published {
+                job,
+                post_type,
+                upload,
+            } => (
+                "published",
+                Some(job),
+                Some(post_type_to_column(*post_type)),
+                Some(millis(*upload)),
+                None,
+                None,
+            ),
+            StatsEventKind::Scheduled { job } => ("scheduled", Some(job), None, None, None, None),
+            StatsEventKind::Failed { job, category } => {
+                ("failed", Some(job), None, None, Some(category.code()), None)
+            }
+            StatsEventKind::LibraryMeasured { bytes } => (
+                "library_measured",
+                None,
+                None,
+                None,
+                None,
+                Some((*bytes).min(i64::MAX as u64) as i64),
+            ),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO stats_events (at_ms, kind, job_id, post_type, duration_ms, category, bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    time_to_column(event.at),
+                    kind,
+                    job.map(|j| j.0 as i64),
+                    post_type,
+                    duration,
+                    category,
+                    bytes,
+                ],
+            )
+            .map_err(raw)?;
+        Ok(())
     }
 
     fn load_library(&mut self) -> Result<Option<LibrarySettings>, StoreError> {

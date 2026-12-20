@@ -32,6 +32,7 @@ mod facebook_settings;
 mod history_view;
 mod library_settings;
 mod schedule_picker;
+mod stats_view;
 
 use facebook_settings::FacebookSettings;
 use history_view::HistoryView;
@@ -83,6 +84,8 @@ pub struct Workspace {
     facebook_settings: FacebookSettings,
     jobs: JobWorker,
     history: HistoryView,
+    /// The Stats view's buckets: day, week or month.
+    stats_period: vidpipe_core::StatsPeriod,
     /// The Job shown in the Details panel. Without one, the first Job at
     /// Review is shown.
     selected: Option<JobId>,
@@ -117,6 +120,7 @@ impl Workspace {
             facebook_settings,
             jobs,
             history,
+            stats_period: vidpipe_core::StatsPeriod::default(),
             selected: None,
             description: None,
             schedule: None,
@@ -219,6 +223,7 @@ impl Workspace {
                     .into_any_element()
             }
             (Section::History, Some(model)) => self.render_history(model, cx),
+            (Section::Stats, Some(model)) => self.render_stats(model, cx),
             (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
             (Section::Settings, Some(model)) => v_flex()
                 .id("settings")
@@ -232,7 +237,6 @@ impl Workspace {
                 ))
                 .child(render_tools_settings(&model.tools, cx))
                 .into_any_element(),
-            (_, Some(_)) => placeholder("Nothing here yet.", cx),
             (_, None) => placeholder("vidpipe couldn't start. See the log below.", cx),
         };
         let banners = match (self.section, model) {

@@ -276,6 +276,28 @@ impl Failure {
         }
     }
 
+    pub(crate) fn stats_not_loaded(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't load Stats".into(),
+            cause: "vidpipe couldn't read its recorded Stats, so the Stats view is empty \
+                    for now. Your Queue and History aren't affected."
+                .into(),
+            action: "Quit and reopen vidpipe".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn stats_not_saved(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't save Stats".into(),
+            cause: "vidpipe couldn't record this step for the Stats view, so Stats will \
+                    miss it. The Job itself goes on. The disk may be full or unavailable."
+                .into(),
+            action: "Free up disk space".into(),
+            details: error.details,
+        }
+    }
+
     pub(crate) fn publish_interrupted() -> Self {
         Self {
             title: "Publishing was interrupted".into(),

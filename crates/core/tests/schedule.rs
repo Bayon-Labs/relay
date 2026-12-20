@@ -341,3 +341,24 @@ fn a_reel_held_by_the_daily_limit_keeps_its_time_as_a_page_video() {
     assert_eq!(request.post_type, PostType::PageVideo);
     assert_eq!(request.publish_at, Some(at));
 }
+
+#[test]
+fn a_scheduled_post_is_recorded_for_stats_as_scheduled() {
+    let world = World::new();
+    let mut pipeline = world.at_review(&video_file("stats"), 30);
+    schedule(&mut pipeline, Some(start() + 2 * DAY));
+    let request = publishes(&pipeline.execute(Command::Publish(JOB)))
+        .pop()
+        .unwrap();
+    run_publish(&mut world.publisher.clone(), &request, &mut |r| {
+        pipeline.execute(Command::RecordPublish(r));
+    });
+
+    let kinds: Vec<_> = pipeline
+        .read_model()
+        .stats_events
+        .iter()
+        .map(|e| e.kind.clone())
+        .collect();
+    assert!(kinds.contains(&vidpipe_core::StatsEventKind::Scheduled { job: JOB }));
+}

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::StatsEvent;
 use crate::{
     Clock, Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
     FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, LibraryError,
@@ -30,6 +31,7 @@ struct State {
     facebook: FacebookRecord,
     history: Vec<HistoryEntry>,
     library: Option<LibrarySettings>,
+    stats_events: Vec<StatsEvent>,
     read_error: Option<String>,
     write_error: Option<String>,
 }
@@ -129,6 +131,23 @@ impl Store for InMemoryStore {
             return Err(StoreError::new(details.clone()));
         }
         state.library = Some(settings.clone());
+        Ok(())
+    }
+
+    fn load_stats_events(&mut self) -> Result<Vec<StatsEvent>, StoreError> {
+        let state = self.state.lock().unwrap();
+        if let Some(details) = &state.read_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        Ok(state.stats_events.clone())
+    }
+
+    fn append_stats_event(&mut self, event: &StatsEvent) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        state.stats_events.push(event.clone());
         Ok(())
     }
 }

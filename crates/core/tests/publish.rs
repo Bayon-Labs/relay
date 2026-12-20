@@ -414,3 +414,33 @@ fn publishing_needs_a_page_the_owner_can_publish_to() {
         JobStatus::ReadyForReview
     );
 }
+
+#[test]
+fn publishing_records_the_post_type_and_upload_time_for_stats() {
+    let world = World::new();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let clock = vidpipe_core::fakes::FakeClock::at(start);
+    let mut pipeline = world
+        .at_review(&video_file("stats"))
+        .with_clock(clock.clone());
+
+    pipeline.execute(Command::Publish(JOB));
+    clock.advance(Duration::from_secs(75));
+    record(
+        &mut pipeline,
+        PublishStep::Published(post("https://fb.example/reel/1")),
+    );
+
+    let last = pipeline.read_model().stats_events.last().cloned();
+    assert_eq!(
+        last,
+        Some(vidpipe_core::StatsEvent {
+            at: start + Duration::from_secs(75),
+            kind: vidpipe_core::StatsEventKind::Published {
+                job: JOB,
+                post_type: PostType::Reel,
+                upload: Duration::from_secs(75),
+            },
+        })
+    );
+}

@@ -10,6 +10,7 @@ use crate::{
     PostType, PublishReport, PublishRequest, PublishStep, Publisher, PublisherErrorKind, Secrets,
     Stage, Store, VideoInfo, VideoRef,
 };
+use crate::{FailureCategory, StatsEvent, StatsEventKind};
 
 /// What the app asks the core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +153,9 @@ pub struct ReadModel {
     pub history: Vec<HistoryEntry>,
     /// The Library folder, its size cap and usage, and any pending cleanup.
     pub library: LibraryModel,
+    /// What happened in the pipeline, oldest first: Stats are computed from
+    /// these with [`ReadModel::stats`].
+    pub stats_events: Vec<StatsEvent>,
 }
 
 impl ReadModel {
@@ -220,8 +224,10 @@ pub struct Pipeline<S: Store> {
     /// in order. Empty in v1.
     transforms: Vec<String>,
     library: Option<Library>,
-    /// What scheduled times are checked against.
+    /// What scheduled times are checked against, and Stats events stamped by.
     clock: Box<dyn Clock>,
+    /// When each running Job's Fetch or publish started, for Stats.
+    started: std::collections::HashMap<JobId, std::time::SystemTime>,
 }
 
 impl<S: Store> Pipeline<S> {
@@ -245,24 +251,62 @@ impl<S: Store> Pipeline<S> {
             }
         }
         let next_id = queue.iter().map(|j| j.id.0).max().unwrap_or(0) + 1;
+        let mut alerts = Vec::new();
+        let stats_events = store.load_stats_events().unwrap_or_else(|error| {
+            alerts.push(Failure::stats_not_loaded(error));
+            Vec::new()
+        });
         Ok(Self {
             store,
             model: ReadModel {
                 queue,
                 notices: Vec::new(),
-                alerts: Vec::new(),
+                alerts,
                 tools: ToolsStatus::default(),
                 facebook: FacebookModel::default(),
                 offline: false,
                 history,
                 library: LibraryModel::default(),
+                stats_events,
             },
             next_id,
             facebook: None,
             transforms: Vec::new(),
             library: None,
             clock: Box::new(SystemClock),
+            started: std::collections::HashMap::new(),
         })
+    }
+
+    /// Records a Stats event; a failure to save it becomes an alert.
+    fn record(&mut self, kind: StatsEventKind) -> Option<Event> {
+        let event = StatsEvent {
+            at: self.clock.now(),
+            kind,
+        };
+        match self.store.append_stats_event(&event) {
+            Ok(()) => {
+                self.model.stats_events.push(event);
+                None
+            }
+            Err(error) => Some(self.alert(Failure::stats_not_saved(error))),
+        }
+    }
+
+    /// How long the Job's Fetch or publish has taken so far.
+    fn elapsed(&mut self, id: JobId) -> std::time::Duration {
+        let now = self.clock.now();
+        self.started
+            .remove(&id)
+            .and_then(|start| now.duration_since(start).ok())
+            .unwrap_or_default()
+    }
+
+    /// The Job at `index` failed its Stage this way: record it for Stats.
+    fn record_failure(&mut self, index: usize, category: FailureCategory) -> Option<Event> {
+        let job = self.model.queue[index].id;
+        self.started.remove(&job);
+        self.record(StatsEventKind::Failed { job, category })
     }
 
     /// Gives the pipeline its Facebook ports, restoring the saved connection.
@@ -306,8 +350,8 @@ impl<S: Store> Pipeline<S> {
         self
     }
 
-    /// Sets the clock scheduled times are checked against. The Mac's clock
-    /// unless set.
+    /// Sets the clock scheduled times are checked against and Stats events
+    /// are stamped by. The Mac's clock unless set.
     pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
         self.clock = Box::new(clock);
         self
@@ -438,10 +482,25 @@ impl<S: Store> Pipeline<S> {
         &mut self,
         run: impl FnOnce(&mut Library, &mut dyn Store, &mut ReadModel) -> Vec<Event>,
     ) -> Vec<Event> {
-        match &mut self.library {
+        let mut events = match &mut self.library {
             Some(library) => run(library, &mut self.store, &mut self.model),
             None => Vec::new(),
+        };
+        let last_recorded = self
+            .model
+            .stats_events
+            .iter()
+            .rev()
+            .find_map(|e| match e.kind {
+                StatsEventKind::LibraryMeasured { bytes } => Some(bytes),
+                _ => None,
+            });
+        if let Some(bytes) = self.model.library.usage
+            && last_recorded != Some(bytes)
+        {
+            events.extend(self.record(StatsEventKind::LibraryMeasured { bytes }));
         }
+        events
     }
 
     /// Starts the first waiting Job in Queue order, unless one is running.
@@ -485,9 +544,20 @@ impl<S: Store> Pipeline<S> {
             Stage::Review => return Vec::new(),
             Stage::Publish => match self.publish_request(index) {
                 Ok(request) => Event::PublishRequested(request),
-                Err(failure) => return self.fail(index, failure),
+                Err(failure) => {
+                    let mut events: Vec<Event> = self
+                        .record_failure(index, FailureCategory::PublishNotReady)
+                        .into_iter()
+                        .collect();
+                    events.extend(self.fail(index, failure));
+                    return events;
+                }
             },
         };
+        if matches!(stage, Stage::Fetch | Stage::Publish) {
+            let now = self.clock.now();
+            self.started.insert(id, now);
+        }
         let job = &mut self.model.queue[index];
         job.status = JobStatus::Running;
         job.failure = None;
@@ -577,14 +647,26 @@ impl<S: Store> Pipeline<S> {
                 let job = &mut self.model.queue[index];
                 job.video = VideoRef::VideoId(video.video_id.clone());
                 job.info = Some(video_info(video));
+                let download = self.elapsed(report.job);
+                let recorded = self.record(StatsEventKind::Fetched {
+                    job: report.job,
+                    download,
+                });
                 let mut events = self.advance(index);
+                events.extend(recorded);
                 events.extend(self.on_library(|lib, _, model| lib.check(model)));
                 events
             }
             FetchStep::Failed(error) if error.kind == FetchErrorKind::Offline => {
                 self.wait_for_connection(index, Failure::fetch_failed(error))
             }
-            FetchStep::Failed(error) => self.fail(index, Failure::fetch_failed(error)),
+            FetchStep::Failed(error) => {
+                let category = FailureCategory::of_fetch(error.kind);
+                let mut events: Vec<Event> =
+                    self.record_failure(index, category).into_iter().collect();
+                events.extend(self.fail(index, Failure::fetch_failed(error)));
+                events
+            }
         }
     }
 
@@ -614,7 +696,12 @@ impl<S: Store> Pipeline<S> {
                     .get(report.index)
                     .cloned()
                     .unwrap_or_else(|| "A Transform".to_owned());
-                self.fail(index, Failure::transform_failed(&name, error))
+                let mut events: Vec<Event> = self
+                    .record_failure(index, FailureCategory::Transform)
+                    .into_iter()
+                    .collect();
+                events.extend(self.fail(index, Failure::transform_failed(&name, error)));
+                events
             }
         }
     }
@@ -893,7 +980,11 @@ impl<S: Store> Pipeline<S> {
             PublishStep::Failed(error) => {
                 let page_name = self.page_name(index);
                 self.model.queue[index].upload = None;
-                self.fail(index, Failure::publish_failed(&page_name, error))
+                let category = FailureCategory::of_publish(error.kind);
+                let mut events: Vec<Event> =
+                    self.record_failure(index, category).into_iter().collect();
+                events.extend(self.fail(index, Failure::publish_failed(&page_name, error)));
+                events
             }
         }
     }
@@ -912,7 +1003,10 @@ impl<S: Store> Pipeline<S> {
         ];
         match self.publish_request(index) {
             Ok(request) => events.push(Event::PublishRequested(request)),
-            Err(failure) => events.extend(self.fail(index, failure)),
+            Err(failure) => {
+                events.extend(self.record_failure(index, FailureCategory::PublishNotReady));
+                events.extend(self.fail(index, failure));
+            }
         }
         events
     }
@@ -950,6 +1044,15 @@ impl<S: Store> Pipeline<S> {
         };
         let mut events = vec![Event::JobChanged(id)];
         events.extend(self.save(index));
+        let upload = self.elapsed(id);
+        events.extend(self.record(StatsEventKind::Published {
+            job: id,
+            post_type: entry.post.post_type,
+            upload,
+        }));
+        if entry.post.scheduled {
+            events.extend(self.record(StatsEventKind::Scheduled { job: id }));
+        }
         match self.store.append_history(&entry) {
             Ok(()) => self.model.history.push(entry),
             Err(error) => events.push(self.alert(Failure::history_not_saved(error))),

@@ -1,4 +1,4 @@
-use crate::{FacebookRecord, HistoryEntry, Job, LibrarySettings};
+use crate::{FacebookRecord, HistoryEntry, Job, LibrarySettings, StatsEvent};
 
 /// Persists the Queue. Implemented by the SQLite adapter, and by
 /// [`crate::fakes::InMemoryStore`] in tests.
@@ -23,6 +23,10 @@ pub trait Store: Send {
     fn load_library(&mut self) -> Result<Option<LibrarySettings>, StoreError>;
     /// Replaces the saved Library folder and size cap.
     fn save_library(&mut self, settings: &LibrarySettings) -> Result<(), StoreError>;
+    /// Every recorded stats event, oldest first.
+    fn load_stats_events(&mut self) -> Result<Vec<StatsEvent>, StoreError>;
+    /// Records a stats event.
+    fn append_stats_event(&mut self, event: &StatsEvent) -> Result<(), StoreError>;
 }
 
 /// A Store failure, carrying the raw error for "Show details". The core turns
