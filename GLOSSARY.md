@@ -63,3 +63,15 @@ _Avoid_: Phase, step
 **Transform**:
 A **Stage** between Fetch and **Review** that adapts the video or its **Description** for the **Page**'s Khmer-speaking audience, such as a dub or a translation.
 _Avoid_: Filter, plugin, processor
+
+**Engine**:
+What runs a **Transform**: either a **Local Model** or a **CLI Agent**, chosen per **Transform** by the **Owner**.
+_Avoid_: Provider, backend, AI
+
+**Local Model**:
+An AI model running on the **Owner**'s Mac. It's the only **Engine** that can produce voice for a dub.
+_Avoid_: Offline model, LLM (when meaning any engine)
+
+**CLI Agent**:
+A command-line AI agent the **Owner** already uses, such as Claude Code, run in the background as an **Engine**.
+_Avoid_: Cloud model, API
