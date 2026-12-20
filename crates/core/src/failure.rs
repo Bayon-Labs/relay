@@ -246,6 +246,11 @@ impl Failure {
                 "Too many requests were made to Facebook in a short time.",
                 "Wait a few minutes, then try again",
             ),
+            PublisherErrorKind::ReelLimitReached => (
+                "The Page has reached its Reel limit",
+                "Facebook allows 30 Reels a day from apps like vidpipe on each Page.",
+                "Try again tomorrow, or publish it as a Page Video",
+            ),
             PublisherErrorKind::Other => (
                 "Facebook reported a problem",
                 "Facebook refused the request.",

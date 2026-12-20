@@ -65,3 +65,32 @@ fn history_entries_are_restored_oldest_first() {
 
     assert_eq!(history, vec![entry(2, "900"), entry(1, "901")]);
 }
+
+#[test]
+fn history_keeps_whether_a_job_was_posted_as_a_reel_or_a_page_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vidpipe.sqlite3");
+    let entry = |job: u64, post_type: PostType| HistoryEntry {
+        job: JobId(job),
+        video_id: format!("tiktok-{job}"),
+        source_url: format!("https://www.tiktok.com/@a/video/{job}"),
+        page: PageId("42".into()),
+        page_name: "Cats".into(),
+        post: PublishedPost {
+            post_type,
+            ..post(&format!("90{job}"))
+        },
+    };
+    let mut store = SqliteStore::open(&path).unwrap();
+    store.append_history(&entry(1, PostType::Reel)).unwrap();
+    store
+        .append_history(&entry(2, PostType::PageVideo))
+        .unwrap();
+
+    let history = SqliteStore::open(&path).unwrap().load_history().unwrap();
+
+    assert_eq!(
+        history,
+        vec![entry(1, PostType::Reel), entry(2, PostType::PageVideo)]
+    );
+}

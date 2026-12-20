@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::{
     Event, FacebookApp, Failure, ListedPage, Notice, PageToken, Publisher, PublisherError,
-    PublisherErrorKind, ReadModel, SecretKey, Secrets, Store, UserToken,
+    PublisherErrorKind, ReadModel, SecretKey, Secrets, Store, UserToken, VideoUploader,
 };
 
 /// Identifies a Facebook Page.
@@ -426,6 +426,21 @@ impl Facebook {
         token
             .map(PageToken)
             .ok_or_else(|| Failure::page_unavailable(&listed.name, reason))
+    }
+
+    /// Who uploads a Page Video's file: the saved developer app and the
+    /// Owner's user token.
+    pub(crate) fn video_uploader(&mut self) -> Result<VideoUploader, Failure> {
+        let app = self.app()?;
+        let token = self
+            .secrets
+            .read(&SecretKey::FacebookUserToken)
+            .map_err(Failure::keychain_not_read)?
+            .ok_or_else(Failure::facebook_not_connected)?;
+        Ok(VideoUploader {
+            app_id: app.app_id,
+            user_token: UserToken(token),
+        })
     }
 
     /// The saved developer app, or why it can't be used.

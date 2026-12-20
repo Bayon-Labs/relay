@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::fetch::FetchProgress;
+use crate::reel::{PostPlan, plan_post};
 use crate::{Failure, PageId, PublishedPost, UploadProgress};
 
 /// Identifies a [`Job`] for its whole life.
@@ -136,6 +137,9 @@ pub struct Job {
     pub upload: Option<UploadProgress>,
     /// Set once published.
     pub post: Option<PublishedPost>,
+    /// Facebook refused this Job as a Reel because its Page reached the
+    /// daily Reel limit, so it posts as a Page Video. Never saved.
+    pub reel_limit_reached: bool,
 }
 
 impl Job {
@@ -153,6 +157,14 @@ impl Job {
             page: None,
             upload: None,
             post: None,
+            reel_limit_reached: false,
         }
+    }
+
+    /// Whether the Job will post as a Reel or a Page Video, and why. Known
+    /// once Fetch has finished.
+    pub fn post_plan(&self) -> Option<PostPlan> {
+        let info = self.info.as_ref()?;
+        Some(plan_post(info, self.reel_limit_reached))
     }
 }

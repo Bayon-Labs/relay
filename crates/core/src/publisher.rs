@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::{FacebookAccount, PageId, UploadProgress, UploadSession};
+use crate::{FacebookAccount, PageId, PostedVideo, UploadProgress, UploadSession, VideoUploader};
 
 /// Talks to Facebook. Implemented by the Graph API adapter, and by
 /// [`crate::fakes::FakePublisher`] in tests.
@@ -63,6 +63,37 @@ pub trait Publisher: Send {
         session: &UploadSession,
         description: &str,
     ) -> Result<String, PublisherError>;
+
+    /// Publishing a Page Video, step 1: opens a Resumable Upload API session
+    /// for a file of `file_length` bytes, and returns its ID
+    /// (`upload:<session>`).
+    fn start_video_upload(
+        &mut self,
+        uploader: &VideoUploader,
+        file_name: &str,
+        file_length: u64,
+    ) -> Result<String, PublisherError>;
+
+    /// Step 2: sends `file` to the upload session, from byte `offset`,
+    /// reporting progress, and returns the uploaded file's handle.
+    fn upload_video_file(
+        &mut self,
+        uploader: &VideoUploader,
+        session: &str,
+        file: &Path,
+        offset: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+    ) -> Result<String, PublisherError>;
+
+    /// Step 3: publishes the uploaded file to the Page's `videos` edge with
+    /// its Description.
+    fn post_page_video(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+        file_handle: &str,
+        description: &str,
+    ) -> Result<PostedVideo, PublisherError>;
 }
 
 /// The Owner's own Facebook developer app.
@@ -157,6 +188,9 @@ pub enum PublisherErrorKind {
     PermissionMissing,
     /// Too many requests; wait and retry.
     RateLimited,
+    /// The Page has published as many Reels through the API as Facebook
+    /// allows in 24 hours. Posting as a Page Video still works.
+    ReelLimitReached,
     /// Anything else Facebook reported.
     Other,
 }

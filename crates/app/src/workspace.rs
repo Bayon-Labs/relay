@@ -384,7 +384,7 @@ impl Render for Workspace {
                                 .child(
                                     panel("Post options", post_options, cx)
                                         .h_auto()
-                                        .min_h(px(170.))
+                                        .min_h(px(250.))
                                         .flex_none()
                                         .border_t_1()
                                         .border_color(cx.theme().border),

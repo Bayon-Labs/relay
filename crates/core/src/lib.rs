@@ -16,6 +16,7 @@ mod notice;
 mod pipeline;
 mod publish;
 mod publisher;
+mod reel;
 mod secrets;
 mod store;
 mod tools;
@@ -34,13 +35,14 @@ pub use job::{Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
 pub use notice::Notice;
 pub use pipeline::{Banner, Command, Event, Pipeline, ReadModel};
 pub use publish::{
-    HistoryEntry, PostType, PublishReport, PublishRequest, PublishStep, PublishedPost,
-    UploadProgress, UploadSession, run_publish,
+    HistoryEntry, PostType, PostedVideo, PublishReport, PublishRequest, PublishStep, PublishedPost,
+    UploadProgress, UploadSession, VideoUploader, run_publish,
 };
 pub use publisher::{
     FacebookApp, ListedPage, LoginRequest, PageToken, Publisher, PublisherError,
     PublisherErrorKind, UserToken,
 };
+pub use reel::{PostPlan, REEL_DAILY_LIMIT, REEL_MAX_SECONDS, REEL_MIN_SECONDS, REEL_MIN_SIZE};
 pub use secrets::{SecretKey, Secrets, SecretsError};
 pub use store::{Store, StoreError};
 pub use tools::{

@@ -8,10 +8,10 @@ use std::time::Duration;
 use crate::{
     Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
     FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, ListedPage,
-    LoginRequest, PageId, PageToken, Publisher, PublisherError, PublisherErrorKind, SecretKey,
-    Secrets, SecretsError, Store, StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager,
-    Transform, TransformError, TransformInput, TransformOutput, TransformProgress, UploadProgress,
-    UploadSession, UserToken,
+    LoginRequest, PageId, PageToken, PostedVideo, Publisher, PublisherError, PublisherErrorKind,
+    SecretKey, Secrets, SecretsError, Store, StoreError, Tool, ToolsError, ToolsErrorKind,
+    ToolsManager, Transform, TransformError, TransformInput, TransformOutput, TransformProgress,
+    UploadProgress, UploadSession, UserToken, VideoUploader,
 };
 
 /// A [`Store`] that keeps the Queue in memory.
@@ -90,6 +90,7 @@ impl Store for InMemoryStore {
         *saved = Job {
             download: None,
             upload: None,
+            reel_limit_reached: false,
             ..job.clone()
         };
         Ok(())
@@ -193,6 +194,9 @@ pub enum PublisherStep {
     StartReel,
     UploadVideo,
     FinishReel,
+    StartVideoUpload,
+    UploadVideoFile,
+    PostPageVideo,
 }
 
 #[derive(Debug, Default)]
@@ -204,6 +208,7 @@ struct PublisherState {
     failures: Vec<(PublisherStep, PublisherError)>,
     publish_calls: Vec<String>,
     reels: u32,
+    video_uploads: u32,
 }
 
 impl FakePublisher {
@@ -226,7 +231,9 @@ impl FakePublisher {
     }
 
     /// The publishing calls made so far, such as `start 1`,
-    /// `upload reel-1 from 0` and `finish reel-1 <description>`.
+    /// `upload reel-1 from 0` and `finish reel-1 <description>` for a Reel,
+    /// or `start upload <file name> <length>`, `upload file upload:1 from 0`
+    /// and `post video 1 handle-1 <description>` for a Page Video.
     pub fn publish_calls(&self) -> Vec<String> {
         self.state.lock().unwrap().publish_calls.clone()
     }
@@ -400,6 +407,72 @@ impl Publisher for FakePublisher {
             "https://www.facebook.com/reel/{}",
             session.video_id
         ))
+    }
+
+    /// Like the Graph API, only the long-lived user token is accepted.
+    fn start_video_upload(
+        &mut self,
+        uploader: &VideoUploader,
+        file_name: &str,
+        file_length: u64,
+    ) -> Result<String, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        let call = format!("start upload {file_name} {file_length}");
+        state.publish_calls.push(call);
+        state.take_failure(PublisherStep::StartVideoUpload)?;
+        if !uploader.user_token.0.starts_with("long-lived-") {
+            return Err(invalid_token("Invalid OAuth access token."));
+        }
+        state.video_uploads += 1;
+        Ok(format!("upload:{}", state.video_uploads))
+    }
+
+    /// Sends the file in one go, from `offset`.
+    fn upload_video_file(
+        &mut self,
+        _uploader: &VideoUploader,
+        session: &str,
+        file: &Path,
+        offset: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+    ) -> Result<String, PublisherError> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state
+                .publish_calls
+                .push(format!("upload file {session} from {offset}"));
+            state.take_failure(PublisherStep::UploadVideoFile)?;
+        }
+        let total = std::fs::metadata(file)
+            .map_err(|e| {
+                PublisherError::new(
+                    PublisherErrorKind::Other,
+                    format!("{}: {e}", file.display()),
+                )
+            })?
+            .len();
+        progress(UploadProgress { sent: total, total });
+        let number = session.trim_start_matches("upload:");
+        Ok(format!("handle-{number}"))
+    }
+
+    fn post_page_video(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+        file_handle: &str,
+        description: &str,
+    ) -> Result<PostedVideo, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        let call = format!("post video {} {file_handle} {description}", page.0);
+        state.publish_calls.push(call);
+        state.take_failure(PublisherStep::PostPageVideo)?;
+        check_page_token(page, token)?;
+        let video_id = format!("video-{}", file_handle.trim_start_matches("handle-"));
+        Ok(PostedVideo {
+            link: format!("https://www.facebook.com/{}/videos/{video_id}", page.0),
+            video_id,
+        })
     }
 }
 

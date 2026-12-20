@@ -39,6 +39,7 @@ fn request(file: &std::path::Path) -> PublishRequest {
         post_type: PostType::Reel,
         file: file.to_owned(),
         description: "Sleepy cat 😴 #cats & dogs".into(),
+        uploader: None,
     }
 }
 

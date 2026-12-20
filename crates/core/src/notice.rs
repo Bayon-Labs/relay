@@ -11,6 +11,9 @@ pub enum Notice {
     FacebookLoginCancelled,
     /// The Default Page can't be published to any more, so it was cleared.
     DefaultPageUnavailable { page_name: String },
+    /// Facebook refused a Reel because the Page reached its daily Reel
+    /// limit, so the Job posts as a Page Video instead.
+    ReelLimitReached { page_name: String },
 }
 
 impl Notice {
@@ -23,6 +26,11 @@ impl Notice {
             Notice::FacebookLoginCancelled => "Facebook login was cancelled.".to_owned(),
             Notice::DefaultPageUnavailable { page_name } => format!(
                 "{page_name} can't be published to any more, so it's no longer the Default Page."
+            ),
+            Notice::ReelLimitReached { page_name } => format!(
+                "{page_name} has reached Facebook's limit of {} Reels a day, so this video is \
+                 being posted as a Page Video instead.",
+                crate::REEL_DAILY_LIMIT
             ),
         }
     }

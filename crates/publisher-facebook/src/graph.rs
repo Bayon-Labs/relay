@@ -12,8 +12,9 @@ use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, SendBody};
 use url::Url;
 use vidpipe_core::{
-    FacebookAccount, FacebookApp, ListedPage, LoginRequest, PageId, PageToken, Publisher,
-    PublisherError, PublisherErrorKind, UploadProgress, UploadSession, UserToken,
+    FacebookAccount, FacebookApp, ListedPage, LoginRequest, PageId, PageToken, PostedVideo,
+    Publisher, PublisherError, PublisherErrorKind, UploadProgress, UploadSession, UserToken,
+    VideoUploader,
 };
 
 /// The Graph API version every call uses.
@@ -30,6 +31,9 @@ pub const PERMISSIONS: [&str; 3] = [
 /// Talks to the Graph API over HTTPS.
 pub struct GraphPublisher {
     graph_url: String,
+    /// Where Page Videos are posted: Meta's guide sends them to
+    /// graph-video.facebook.com.
+    video_url: String,
     agent: Agent,
 }
 
@@ -42,7 +46,10 @@ impl Default for GraphPublisher {
 impl GraphPublisher {
     /// The real Graph API.
     pub fn new() -> Self {
-        Self::with_graph_url(&format!("https://graph.facebook.com/{GRAPH_API_VERSION}"))
+        Self {
+            video_url: format!("https://graph-video.facebook.com/{GRAPH_API_VERSION}"),
+            ..Self::with_graph_url(&format!("https://graph.facebook.com/{GRAPH_API_VERSION}"))
+        }
     }
 
     /// A Graph API at `graph_url`, such as a local fake in tests. It includes
@@ -64,8 +71,10 @@ impl GraphPublisher {
             .http_status_as_error(false)
             .build()
             .into();
+        let graph_url = graph_url.trim_end_matches('/').to_owned();
         Self {
-            graph_url: graph_url.trim_end_matches('/').to_owned(),
+            video_url: graph_url.clone(),
+            graph_url,
             agent,
         }
     }
@@ -362,7 +371,7 @@ impl Publisher for GraphPublisher {
             &format!("POST {path} (finish)"),
             result,
             &[&token.0],
-            Context::Other,
+            Context::ReelPublish,
         )?;
         if !done.success {
             return Err(PublisherError::new(
@@ -389,6 +398,133 @@ impl Publisher for GraphPublisher {
             None => fallback,
         })
     }
+
+    // The Page Video flow follows "Publish Videos to a Facebook Page"
+    // (https://developers.facebook.com/docs/video-api/guides/publishing/,
+    // checked 2026-12-20): the Resumable Upload API (POST /{app-id}/uploads,
+    // then POST /upload:{session} with `file_offset`, both with a user token)
+    // gives a file handle, which POST /{page-id}/videos publishes as
+    // `fbuploader_video_file_chunk` with the Page token.
+
+    fn start_video_upload(
+        &mut self,
+        uploader: &VideoUploader,
+        file_name: &str,
+        file_length: u64,
+    ) -> Result<String, PublisherError> {
+        let path = format!("/{}/uploads", uploader.app_id);
+        let result = self
+            .agent
+            .post(&format!("{}{path}", self.graph_url))
+            .query("file_name", file_name)
+            .query("file_length", file_length.to_string())
+            .query("file_type", "video/mp4")
+            .query("access_token", &uploader.user_token.0)
+            .send_empty();
+        let started: StartedUpload = decode(
+            &format!("POST {path}"),
+            result,
+            &[&uploader.user_token.0],
+            Context::Other,
+        )?;
+        Ok(started.id)
+    }
+
+    fn upload_video_file(
+        &mut self,
+        uploader: &VideoUploader,
+        session: &str,
+        file: &Path,
+        offset: u64,
+        progress: &mut dyn FnMut(UploadProgress),
+    ) -> Result<String, PublisherError> {
+        let call = "POST /upload:<session>".to_owned();
+        let unreadable = |error: std::io::Error| {
+            PublisherError::new(
+                PublisherErrorKind::Other,
+                format!("{call}: reading {}: {error}", file.display()),
+            )
+        };
+        let mut opened = File::open(file).map_err(unreadable)?;
+        let total = opened.metadata().map_err(unreadable)?.len();
+        let offset = offset.min(total);
+        opened.seek(SeekFrom::Start(offset)).map_err(unreadable)?;
+        let mut body = Counted {
+            file: opened,
+            sent: offset,
+            total,
+            progress,
+        };
+        let token = &uploader.user_token.0;
+        let result = self
+            .agent
+            .post(&format!("{}/{session}", self.graph_url))
+            .header("Authorization", &format!("OAuth {token}"))
+            .header("file_offset", &offset.to_string())
+            .header("Content-Length", &(total - offset).to_string())
+            .content_type("application/octet-stream")
+            .config()
+            // A large video takes longer than other calls' 30 seconds.
+            .timeout_global(None)
+            .build()
+            .send(SendBody::from_reader(&mut body));
+        let uploaded: UploadedFile = decode(&call, result, &[token], Context::Other)?;
+        Ok(uploaded.h)
+    }
+
+    fn post_page_video(
+        &mut self,
+        page: &PageId,
+        token: &PageToken,
+        file_handle: &str,
+        description: &str,
+    ) -> Result<PostedVideo, PublisherError> {
+        let path = format!("/{}/videos", page.0);
+        let result = self
+            .agent
+            .post(&format!("{}{path}", self.video_url))
+            .send_form([
+                ("access_token", token.0.as_str()),
+                ("description", description),
+                ("fbuploader_video_file_chunk", file_handle),
+            ]);
+        let posted: PostedId =
+            decode(&format!("POST {path}"), result, &[&token.0], Context::Other)?;
+        let fallback = format!("https://www.facebook.com/{}/videos/{}", page.0, posted.id);
+        let permalink = self
+            .get::<Permalink>(
+                &format!("{}/{}", self.graph_url, posted.id),
+                &[("fields", "permalink_url"), ("access_token", &token.0)],
+                &[&token.0],
+                Context::Other,
+            )
+            .ok()
+            .and_then(|p| p.permalink_url)
+            .filter(|url| !url.is_empty());
+        Ok(PostedVideo {
+            link: match permalink {
+                Some(url) if url.starts_with('/') => format!("https://www.facebook.com{url}"),
+                Some(url) => url,
+                None => fallback,
+            },
+            video_id: posted.id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct StartedUpload {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct UploadedFile {
+    h: String,
+}
+
+#[derive(Deserialize)]
+struct PostedId {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -412,6 +548,9 @@ struct Permalink {
 enum Context {
     /// Swapping the login code: a bad code is a code error, not a bad request.
     CodeExchange,
+    /// Publishing a Reel (the `finish` phase), where Facebook enforces the
+    /// daily Reel limit: a rate limit there means the limit is reached.
+    ReelPublish,
     Other,
 }
 
@@ -467,6 +606,20 @@ struct GraphError {
 }
 
 fn classify(error: &GraphError, context: Context) -> PublisherErrorKind {
+    // "Reels API is limited to 30 API-published posts within a 24-hour moving
+    // period. This limit is enforced on the POST /{page_id}/video_reels
+    // endpoint when attempting to publish a reel."
+    // (https://developers.facebook.com/docs/video-api/guides/reels-publishing/)
+    // Meta doesn't document the error code, so any throttling code there, or
+    // a message about a limit, is taken as the daily Reel limit.
+    let message = error.message.to_ascii_lowercase();
+    let about_a_post_limit =
+        message.contains("limit") && ["reel", "post", "24"].iter().any(|w| message.contains(w));
+    if context == Context::ReelPublish
+        && (matches!(error.code, 4 | 9 | 17 | 32 | 341 | 613 | 80001) || about_a_post_limit)
+    {
+        return PublisherErrorKind::ReelLimitReached;
+    }
     match error.code {
         101 => PublisherErrorKind::InvalidApp,
         1 if error.message.to_ascii_lowercase().contains("client secret") => {

@@ -17,8 +17,8 @@ use gpui_component::{
 };
 use vidpipe_core::{
     Command, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus, PageAvailability,
-    PublishRequest, Publisher, ReadModel, Stage, Transform, TransformRequest, VideoRef, run_fetch,
-    run_publish, run_transform,
+    PostType, PublishRequest, Publisher, ReadModel, Stage, Transform, TransformRequest, VideoRef,
+    run_fetch, run_publish, run_transform,
 };
 
 use crate::workspace::Workspace;
@@ -397,10 +397,12 @@ pub fn render_publish_controls(
         });
     let no_pages = model.facebook.pages.is_empty();
     let duplicate = model.duplicate_of(job);
+    let plan = job.post_plan();
+    let post_type = plan.as_ref().map_or(PostType::Reel, |p| p.post_type);
     let publish = Button::new("publish")
         .primary()
         .icon(IconName::ArrowUp)
-        .label("Publish as Reel")
+        .label(format!("Publish as {}", post_type.name()))
         .disabled(target.is_none() || busy || duplicate.is_some())
         .on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| this.send(Command::Publish(id), cx)),
@@ -427,6 +429,27 @@ pub fn render_publish_controls(
             )
         })
         .child(h_flex().flex_wrap().gap_1().children(pages))
+        .when_some(plan, |this, plan| {
+            this.child(
+                v_flex()
+                    .gap_0p5()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Post as"),
+                    )
+                    .child(div().text_sm().child(plan.post_type.name()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(plan.reason),
+                    ),
+            )
+        })
         .children(duplicate.map(|earlier| render_duplicate_warning(id, earlier, busy, cx)))
         .into_any_element()
 }

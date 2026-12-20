@@ -5,8 +5,8 @@ use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
 use crate::{
     FacebookModel, Failure, HistoryEntry, Job, JobId, JobStatus, Language, Notice, Page, PageId,
-    PostType, PublishReport, PublishRequest, PublishStep, Publisher, Secrets, Stage, Store,
-    VideoInfo, VideoRef,
+    PostType, PublishReport, PublishRequest, PublishStep, Publisher, PublisherErrorKind, Secrets,
+    Stage, Store, VideoInfo, VideoRef,
 };
 
 /// What the app asks the core to do.
@@ -666,7 +666,12 @@ impl<S: Store> Pipeline<S> {
         if let Err(failure) = publishable_page(&page, &self.model) {
             return vec![self.alert(failure)];
         }
-        self.model.queue[index].page = Some(page);
+        let job = &mut self.model.queue[index];
+        if job.page.as_ref() != Some(&page) {
+            // The daily Reel limit is the old Page's.
+            job.reel_limit_reached = false;
+        }
+        job.page = Some(page);
         let mut events = vec![Event::JobChanged(id)];
         events.extend(self.save(index));
         events
@@ -713,17 +718,25 @@ impl<S: Store> Pipeline<S> {
             return Err(Failure::no_page_chosen());
         };
         let id = job.id;
-        let token = match &mut self.facebook {
-            Some(facebook) => facebook.page_token(&page, &self.model)?,
-            None => return Err(Failure::facebook_unavailable()),
+        let post_type = job
+            .post_plan()
+            .map_or(PostType::Reel, |plan| plan.post_type);
+        let Some(facebook) = &mut self.facebook else {
+            return Err(Failure::facebook_unavailable());
+        };
+        let token = facebook.page_token(&page, &self.model)?;
+        let uploader = match post_type {
+            PostType::Reel => None,
+            PostType::PageVideo => Some(facebook.video_uploader()?),
         };
         Ok(PublishRequest {
             job: id,
             page,
             token,
-            post_type: PostType::Reel,
+            post_type,
             file: info.file,
             description: info.description,
+            uploader,
         })
     }
 
@@ -741,12 +754,37 @@ impl<S: Store> Pipeline<S> {
                 vec![Event::JobChanged(report.job)]
             }
             PublishStep::Published(post) => self.published(index, post),
+            PublishStep::Failed(error)
+                if error.kind == PublisherErrorKind::ReelLimitReached
+                    && !self.model.queue[index].reel_limit_reached =>
+            {
+                self.fall_back_to_page_video(index)
+            }
             PublishStep::Failed(error) => {
                 let page_name = self.page_name(index);
                 self.model.queue[index].upload = None;
                 self.fail(index, Failure::publish_failed(&page_name, error))
             }
         }
+    }
+
+    /// Facebook refused the Job at `index` as a Reel because its Page reached
+    /// the daily Reel limit: tell the Owner, and publish it as a Page Video.
+    fn fall_back_to_page_video(&mut self, index: usize) -> Vec<Event> {
+        let page_name = self.page_name(index);
+        let job = &mut self.model.queue[index];
+        job.reel_limit_reached = true;
+        job.upload = None;
+        let id = job.id;
+        let mut events = vec![
+            self.notify(Notice::ReelLimitReached { page_name }),
+            Event::JobChanged(id),
+        ];
+        match self.publish_request(index) {
+            Ok(request) => events.push(Event::PublishRequested(request)),
+            Err(failure) => events.extend(self.fail(index, failure)),
+        }
+        events
     }
 
     /// The name of the Page the Job at `index` publishes to.

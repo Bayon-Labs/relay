@@ -532,12 +532,14 @@ fn status_from_column(value: &str) -> Result<JobStatus, StoreError> {
 fn post_type_to_column(post_type: PostType) -> &'static str {
     match post_type {
         PostType::Reel => "reel",
+        PostType::PageVideo => "page_video",
     }
 }
 
 fn post_type_from_column(value: &str) -> Result<PostType, StoreError> {
     match value {
         "reel" => Ok(PostType::Reel),
+        "page_video" => Ok(PostType::PageVideo),
         other => Err(corrupt("post_type", other)),
     }
 }

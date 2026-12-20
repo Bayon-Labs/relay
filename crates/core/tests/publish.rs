@@ -189,6 +189,7 @@ fn publish_asks_for_the_reel_with_the_edited_description_and_the_chosen_pages_to
             post_type: PostType::Reel,
             file,
             description: "Edited #cats".into(),
+            uploader: None,
         }]
     );
     let job = &pipeline.read_model().queue[0];

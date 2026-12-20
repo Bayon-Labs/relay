@@ -4,19 +4,22 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use crate::{JobId, PageId, PageToken, Publisher, PublisherError};
+use crate::{JobId, PageId, PageToken, Publisher, PublisherError, PublisherErrorKind, UserToken};
 
 /// How a video is posted to a Page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostType {
     /// Through the three-phase `video_reels` flow.
     Reel,
+    /// Through the Resumable Upload API, then the Page's `videos` edge.
+    PageVideo,
 }
 
 impl PostType {
     pub fn name(self) -> &'static str {
         match self {
             PostType::Reel => "Reel",
+            PostType::PageVideo => "Page Video",
         }
     }
 }
@@ -33,6 +36,25 @@ pub struct PublishRequest {
     pub file: PathBuf,
     /// The Description as the Owner left it at Review.
     pub description: String,
+    /// Who uploads a Page Video's file; set only for a Page Video.
+    pub uploader: Option<VideoUploader>,
+}
+
+/// The Resumable Upload API takes the Owner's developer app and a user
+/// token, not a Page token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoUploader {
+    pub app_id: String,
+    pub user_token: UserToken,
+}
+
+/// A Page Video Facebook has published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedVideo {
+    /// The Facebook video ID.
+    pub video_id: String,
+    /// The post's address, to open in the browser.
+    pub link: String,
 }
 
 /// An upload session Facebook opened for one video.
@@ -143,6 +165,47 @@ fn publish(
                 post_type: PostType::Reel,
                 video_id: session.video_id,
                 link,
+                published_at: SystemTime::now(),
+            })
+        }
+        PostType::PageVideo => {
+            let Some(uploader) = &request.uploader else {
+                return Err(PublisherError::new(
+                    PublisherErrorKind::Other,
+                    "a Page Video needs the developer app and user token to upload",
+                ));
+            };
+            let length = std::fs::metadata(&request.file)
+                .map_err(|error| {
+                    PublisherError::new(
+                        PublisherErrorKind::Other,
+                        format!("reading {}: {error}", request.file.display()),
+                    )
+                })?
+                .len();
+            let file_name = request
+                .file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "video.mp4".to_owned());
+            let session = publisher.start_video_upload(uploader, &file_name, length)?;
+            let handle = publisher.upload_video_file(
+                uploader,
+                &session,
+                &request.file,
+                0,
+                &mut |progress| {
+                    report(PublishReport {
+                        job,
+                        step: PublishStep::Progress(progress),
+                    })
+                },
+            )?;
+            let posted = publisher.post_page_video(page, token, &handle, &request.description)?;
+            Ok(PublishedPost {
+                post_type: PostType::PageVideo,
+                video_id: posted.video_id,
+                link: posted.link,
                 published_at: SystemTime::now(),
             })
         }
