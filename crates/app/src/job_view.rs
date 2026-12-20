@@ -24,6 +24,8 @@ use vidpipe_core::{
     TransformRequest, VideoRef, run_fetch, run_publish, run_transform,
 };
 
+use vidpipe_fetcher_ytdlp::fetch::FetchStopper;
+
 use crate::workspace::{Workspace, first_offer, local_time};
 
 /// Makes a fetcher that saves into a given Library folder.
@@ -38,6 +40,9 @@ pub struct JobWorker {
     publisher: Arc<Mutex<Box<dyn Publisher>>>,
     /// Makes a fetcher that saves into a given Library folder.
     fetcher_for: Option<Arc<FetcherFor>>,
+    /// Stops the running fetch, which is `fetching`'s, when it's cancelled.
+    stopper: Option<FetchStopper>,
+    fetching: Arc<Mutex<Option<JobId>>>,
 }
 
 impl JobWorker {
@@ -51,6 +56,25 @@ impl JobWorker {
             transforms: Arc::new(transforms.into_iter().map(Mutex::new).collect()),
             publisher: Arc::new(Mutex::new(publisher)),
             fetcher_for: None,
+            stopper: None,
+            fetching: Arc::default(),
+        }
+    }
+
+    /// How to stop a running fetch when its Job is cancelled.
+    pub fn with_fetch_stopper(mut self, stopper: FetchStopper) -> Self {
+        self.stopper = Some(stopper);
+        self
+    }
+
+    /// The Job `id` was cancelled: stop its fetch if it's running. (A
+    /// running publish can't be cancelled, and v1 has no Transforms.)
+    pub fn cancel(&self, id: JobId) {
+        let fetching = self.fetching.lock().unwrap_or_else(|e| e.into_inner());
+        if *fetching == Some(id)
+            && let Some(stopper) = &self.stopper
+        {
+            stopper.stop();
         }
     }
 
@@ -98,6 +122,7 @@ impl JobWorker {
     /// Does `request` on a background task, feeding each report back into
     /// the Workspace's pipeline as it happens.
     pub fn fetch(&self, request: FetchRequest, cx: &mut Context<Workspace>) {
+        *self.fetching.lock().unwrap_or_else(|e| e.into_inner()) = Some(request.job);
         let fetcher = self.fetcher.clone();
         let (reports, mut received) = futures::channel::mpsc::unbounded();
         cx.background_spawn(async move {
@@ -173,6 +198,7 @@ pub fn stage_and_status(job: &Job) -> String {
         (_, JobStatus::Failed) => "Failed".to_owned(),
         (_, JobStatus::Published) if is_scheduled(job) => "Scheduled".to_owned(),
         (_, JobStatus::Published) => "Done".to_owned(),
+        (_, JobStatus::Cancelled) => "Cancelled".to_owned(),
     };
     format!("{stage} · {status}")
 }
@@ -235,6 +261,47 @@ pub fn reviewable(job: &Job) -> bool {
             && job.uploaded.is_none())
 }
 
+/// Queue controls for one Job: move a waiting Job, cancel, retry a
+/// cancelled one, remove. The same are on the keyboard (see `menus`).
+fn render_job_actions(job: &Job, cx: &Context<Workspace>) -> AnyElement {
+    let id = job.id;
+    let waiting = job.status == JobStatus::Waiting;
+    let publishing = job.stage == Stage::Publish && job.status == JobStatus::Running;
+    let button = |name: &'static str, label: &'static str, command: Command| {
+        Button::new(name).small().label(label).on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.send(command.clone(), cx)),
+        )
+    };
+    h_flex()
+        .gap_1()
+        .flex_wrap()
+        .when(waiting, |this| {
+            this.child(button(
+                "move-earlier",
+                "Move up",
+                Command::MoveJobEarlier(id),
+            ))
+            .child(button("move-later", "Move down", Command::MoveJobLater(id)))
+        })
+        .when(
+            matches!(job.status, JobStatus::Waiting | JobStatus::Running),
+            |this| {
+                this.child(
+                    button("cancel-job", "Cancel", Command::CancelJob(id)).disabled(publishing),
+                )
+            },
+        )
+        .when(job.status == JobStatus::Cancelled, |this| {
+            this.child(button("retry-cancelled", "Retry", Command::RetryJob(id)))
+        })
+        .child(
+            button("remove-job", "Remove", Command::RemoveJob(id))
+                .danger()
+                .disabled(publishing),
+        )
+        .into_any_element()
+}
+
 /// The Details panel for one Job. At Review: the preview, the editable
 /// Description (`description`); once published, the post link.
 pub fn render_job_details(
@@ -281,6 +348,18 @@ pub fn render_job_details(
                         )),
                     ),
             );
+    }
+    details = details.child(render_job_actions(job, cx));
+    if let Some(author) = model.other_author(job) {
+        details = details.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().warning)
+                .child(format!(
+                    "This video is from @{}, not your Channel. You can still publish it.",
+                    author.trim_start_matches('@')
+                )),
+        );
     }
     let Some(info) = &job.info else {
         return details.into_any_element();

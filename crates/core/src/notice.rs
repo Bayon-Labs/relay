@@ -14,6 +14,11 @@ pub enum Notice {
     /// Facebook refused a Reel because the Page reached its daily Reel
     /// limit, so the Job posts as a Page Video instead.
     ReelLimitReached { page_name: String },
+    /// A fetched video was posted by someone other than the Owner's Channel.
+    /// It's a warning: the Job carries on.
+    NotFromChannel { author: String, channel: String },
+    /// The Owner tried to cancel a Job while it's publishing.
+    PublishCantBeCancelled,
 }
 
 impl Notice {
@@ -32,6 +37,13 @@ impl Notice {
                  being posted as a Page Video instead.",
                 crate::REEL_DAILY_LIMIT
             ),
+            Notice::NotFromChannel { author, channel } => format!(
+                "This video is from @{author}, not your Channel @{channel}. You can still \
+                 publish it if you have the rights to it."
+            ),
+            Notice::PublishCantBeCancelled => "This Job is publishing and can't be cancelled \
+                 now: Facebook may already have the video. Wait for it to finish."
+                .to_owned(),
         }
     }
 }

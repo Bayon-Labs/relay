@@ -18,6 +18,7 @@ futures = "0.3"
 vidpipe-publisher-facebook.workspace = true
 vidpipe-secrets-keychain.workspace = true
 vidpipe-library-fs.workspace = true
+vidpipe-notifier-macos.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use vidpipe_core::{FetchErrorKind, FetchProgress, Fetcher, Language};
 use vidpipe_fetcher_ytdlp::fetch::{
-    FORMAT, VideoMetadata, YtDlpFetcher, classify_error, parse_progress,
+    FORMAT, FetchStopper, VideoMetadata, YtDlpFetcher, classify_error, parse_progress,
 };
 
 fn fixture(name: &str) -> String {
@@ -240,6 +240,33 @@ printf 'not really a video' > "$file"
             "{}",
             error.details
         );
+    }
+
+    #[test]
+    fn a_stopped_fetch_ends_at_once_with_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let yt_dlp = dir.path().join("yt-dlp");
+        std::fs::write(
+            &yt_dlp,
+            "#!/bin/sh\necho 'vidpipe-progress 1 10 NA 1.0'\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&yt_dlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stopper = FetchStopper::default();
+        let mut fetcher = YtDlpFetcher::new(
+            yt_dlp,
+            dir.path().join("no-ffmpeg"),
+            dir.path().join("Library"),
+        )
+        .with_stopper(stopper.clone());
+        let started = std::time::Instant::now();
+
+        let error = fetcher
+            .fetch("https://www.tiktok.com/@a/video/1", &mut |_| stopper.stop())
+            .unwrap_err();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(error.details.contains("yt-dlp exited"), "{}", error.details);
     }
 
     #[test]

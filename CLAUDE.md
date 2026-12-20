@@ -29,6 +29,8 @@ crates/
                  port, plus the loopback redirect the Facebook login returns to.
   secrets-keychain/  vidpipe-secrets-keychain: macOS Keychain adapter for the `Secrets`
                  port (every call fails off macOS).
+  notifier-macos/  vidpipe-notifier-macos: macOS notifications adapter for the `Notifier`
+                 port (shows nothing off macOS).
   app/           vidpipe-app: thin GPUI app (binary `vidpipe`). Renders the read model,
                  sends commands. No domain logic.
 ```

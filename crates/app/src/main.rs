@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme};
 use vidpipe_core::{Failure, Pipeline, Tool, Transform};
-use vidpipe_fetcher_ytdlp::fetch::YtDlpFetcher;
+use vidpipe_fetcher_ytdlp::fetch::{FetchStopper, YtDlpFetcher};
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_library_fs::DiskLibrary;
+use vidpipe_notifier_macos::MacNotifier;
 use vidpipe_publisher_facebook::GraphPublisher;
 use vidpipe_secrets_keychain::KeychainSecrets;
 use vidpipe_store_sqlite::SqliteStore;
@@ -42,15 +43,20 @@ fn main() {
                 .as_ref()
                 .map(|p| p.read_model().library.folder.clone())
                 .unwrap_or_else(|_| library_dir());
-            let fetcher = YtDlpFetcher::with_tools(&tools, library);
+            let stopper = FetchStopper::default();
+            let fetcher = YtDlpFetcher::with_tools(&tools, library).with_stopper(stopper.clone());
             let (yt_dlp, ffmpeg) = (tools.path(Tool::YtDlp), tools.path(Tool::Ffmpeg));
             let jobs = JobWorker::new(
                 Box::new(fetcher),
                 transforms,
                 Box::new(GraphPublisher::new()),
             )
+            .with_fetch_stopper(stopper.clone())
             .with_fetcher_for(move |folder| {
-                Box::new(YtDlpFetcher::new(yt_dlp.clone(), ffmpeg.clone(), folder))
+                Box::new(
+                    YtDlpFetcher::new(yt_dlp.clone(), ffmpeg.clone(), folder)
+                        .with_stopper(stopper.clone()),
+                )
             });
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -88,7 +94,9 @@ fn open_pipeline() -> Result<Pipeline<SqliteStore>, Failure> {
         action: "Quit and reopen vidpipe".into(),
         details: error.details,
     })?;
-    Ok(Pipeline::open(store)?.with_facebook(GraphPublisher::new(), KeychainSecrets::new()))
+    Ok(Pipeline::open(store)?
+        .with_facebook(GraphPublisher::new(), KeychainSecrets::new())
+        .with_notifier(MacNotifier))
 }
 
 /// `~/Library/Application Support/vidpipe/vidpipe.sqlite3` on macOS.

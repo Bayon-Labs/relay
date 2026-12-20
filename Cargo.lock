@@ -6700,6 +6700,7 @@ dependencies = [
  "vidpipe-core",
  "vidpipe-fetcher-ytdlp",
  "vidpipe-library-fs",
+ "vidpipe-notifier-macos",
  "vidpipe-publisher-facebook",
  "vidpipe-secrets-keychain",
  "vidpipe-store-sqlite",
@@ -6734,6 +6735,14 @@ name = "vidpipe-library-fs"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "vidpipe-core",
+]
+
+[[package]]
+name = "vidpipe-notifier-macos"
+version = "0.1.0"
+dependencies = [
+ "mac-notification-sys",
  "vidpipe-core",
 ]
 

@@ -43,6 +43,39 @@ impl Failure {
         }
     }
 
+    pub(crate) fn queue_order_not_saved(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't change the Queue".into(),
+            cause: "vidpipe couldn't write its saved data, so the Queue was left as it was. \
+                    The disk may be full or unavailable."
+                .into(),
+            action: "Free up disk space, then try again".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn settings_not_loaded(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't load your settings".into(),
+            cause: "vidpipe couldn't read its saved data, so the Channel and notification \
+                    settings are back to their defaults for now."
+                .into(),
+            action: "Quit and reopen vidpipe; if it keeps happening, check the disk".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn settings_not_saved(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't save your settings".into(),
+            cause: "vidpipe couldn't write its saved data, so the change wasn't kept. \
+                    The disk may be full or unavailable."
+                .into(),
+            action: "Free up disk space, then change the setting again".into(),
+            details: error.details,
+        }
+    }
+
     pub(crate) fn job_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't save a Job's progress".into(),

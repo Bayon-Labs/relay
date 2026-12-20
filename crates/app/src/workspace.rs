@@ -26,16 +26,21 @@ use crate::job_view::{
     JobWorker, render_job_details, render_job_progress, render_publish_controls, reviewable,
     stage_and_status, video_label,
 };
-use crate::menus::{Minimize, Zoom};
+use crate::menus::{
+    CancelJob, Minimize, MoveJobDown, MoveJobUp, NextForReview, PreviousForReview, RemoveJob,
+    WORKSPACE, Zoom,
+};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
 
 mod facebook_settings;
+mod general_settings;
 mod history_view;
 mod library_settings;
 mod schedule_picker;
 mod stats_view;
 
 use facebook_settings::FacebookSettings;
+use general_settings::GeneralSettings;
 use history_view::HistoryView;
 pub use history_view::local_time;
 use schedule_picker::SchedulePicker;
@@ -83,6 +88,7 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     tools: ToolsWorker,
     facebook_settings: FacebookSettings,
+    general_settings: GeneralSettings,
     jobs: JobWorker,
     history: HistoryView,
     /// The Stats view's buckets: day, week or month.
@@ -112,6 +118,11 @@ impl Workspace {
             .ok()
             .and_then(|p| p.read_model().facebook.app_id.clone());
         let facebook_settings = FacebookSettings::new(app_id.as_deref(), window, cx);
+        let settings = pipeline
+            .as_ref()
+            .map(|p| p.read_model().settings.clone())
+            .unwrap_or_default();
+        let general_settings = GeneralSettings::new(&settings, window, cx);
         let history = HistoryView::new(window, cx);
         let mut this = Self {
             pipeline,
@@ -119,6 +130,7 @@ impl Workspace {
             focus_handle,
             tools: ToolsWorker::new(tools),
             facebook_settings,
+            general_settings,
             jobs,
             history,
             stats_period: vidpipe_core::StatsPeriod::default(),
@@ -168,6 +180,8 @@ impl Workspace {
             Event::OpenBrowser { url } => cx.open_url(&url),
             Event::LibraryFolderChanged(folder) => self.jobs.move_library(folder),
             Event::RetryLater { at } => retry_at(at, cx),
+            Event::JobCancelled(id) => self.jobs.cancel(id),
+            Event::JobRemoved(id) if self.selected == Some(id) => self.selected = None,
             _ => {}
         }
     }
@@ -194,6 +208,36 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The Job the Queue shortcuts act on: the one in the Details panel.
+    fn shortcut_target(&self) -> Option<JobId> {
+        let model = self.pipeline.as_ref().ok()?.read_model();
+        self.shown_job(model).map(|j| j.id)
+    }
+
+    fn step_review(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Ok(pipeline) = &self.pipeline else {
+            return;
+        };
+        let model = pipeline.read_model();
+        let current = self.shortcut_target();
+        let next = if forward {
+            model.next_for_review(current)
+        } else {
+            model.previous_for_review(current)
+        };
+        if let Some(id) = next {
+            self.selected = Some(id);
+            self.section = Section::Queue;
+            cx.notify();
+        }
+    }
+
+    fn on_job_shortcut(&mut self, make: fn(JobId) -> Command, cx: &mut Context<Self>) {
+        if let Some(id) = self.shortcut_target() {
+            self.send(make(id), cx);
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = Section::ALL.map(|section| {
             SidebarMenuItem::new(section.label())
@@ -211,36 +255,40 @@ impl Workspace {
     }
 
     fn render_center(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
-        let body = match (self.section, model) {
-            (Section::Queue, Some(model)) if !model.queue.is_empty() => {
-                let shown = self.shown_job(model).map(|j| j.id);
-                v_flex()
-                    .gap_1()
-                    .children(
-                        model
-                            .queue
-                            .iter()
-                            .map(|job| render_job(job, shown == Some(job.id), cx)),
-                    )
-                    .into_any_element()
-            }
-            (Section::History, Some(model)) => self.render_history(model, cx),
-            (Section::Stats, Some(model)) => self.render_stats(model, cx),
-            (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
-            (Section::Settings, Some(model)) => v_flex()
-                .id("settings")
-                .size_full()
-                .overflow_y_scroll()
-                .gap_6()
-                .child(self.render_facebook_settings(&model.facebook, cx))
-                .child(library_settings::render_library_settings(
-                    &model.library,
-                    cx,
-                ))
-                .child(render_tools_settings(&model.tools, cx))
-                .into_any_element(),
-            (_, None) => placeholder("vidpipe couldn't start. See the log below.", cx),
-        };
+        let body =
+            match (self.section, model) {
+                (Section::Queue, Some(model)) if !model.queue.is_empty() => {
+                    let shown = self.shown_job(model).map(|j| j.id);
+                    v_flex()
+                        .id("queue")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(
+                            model.queue.iter().enumerate().map(|(index, job)| {
+                                render_job(job, index, shown == Some(job.id), cx)
+                            }),
+                        )
+                        .into_any_element()
+                }
+                (Section::History, Some(model)) => self.render_history(model, cx),
+                (Section::Stats, Some(model)) => self.render_stats(model, cx),
+                (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
+                (Section::Settings, Some(model)) => v_flex()
+                    .id("settings")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .gap_6()
+                    .child(self.render_general_settings(&model.settings, cx))
+                    .child(self.render_facebook_settings(&model.facebook, cx))
+                    .child(library_settings::render_library_settings(
+                        &model.library,
+                        cx,
+                    ))
+                    .child(render_tools_settings(&model.tools, cx))
+                    .into_any_element(),
+                (_, None) => placeholder("vidpipe couldn't start. See the log below.", cx),
+            };
         let banners = match (self.section, model) {
             (Section::Queue, Some(model)) => model.banners(),
             _ => Vec::new(),
@@ -390,8 +438,25 @@ impl Render for Workspace {
         let bottom = self.render_bottom(cx);
         h_flex()
             .id("workspace")
+            .key_context(WORKSPACE)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|this, _: &NextForReview, _, cx| this.step_review(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousForReview, _, cx| this.step_review(false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MoveJobUp, _, cx| {
+                this.on_job_shortcut(Command::MoveJobEarlier, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveJobDown, _, cx| {
+                this.on_job_shortcut(Command::MoveJobLater, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CancelJob, _, cx| {
+                this.on_job_shortcut(Command::CancelJob, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RemoveJob, _, cx| {
+                this.on_job_shortcut(Command::RemoveJob, cx)
+            }))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .size_full()
@@ -563,11 +628,52 @@ fn render_banner(banner: &Banner, cx: &Context<Workspace>) -> AnyElement {
         .into_any_element()
 }
 
-fn render_job(job: &Job, shown: bool, cx: &Context<Workspace>) -> AnyElement {
+/// A waiting Job being dragged to a new place in the Queue.
+#[derive(Clone)]
+struct DraggedJob {
+    id: JobId,
+    label: gpui::SharedString,
+}
+
+impl Render for DraggedJob {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().accent)
+            .text_sm()
+            .opacity(0.9)
+            .child(self.label.clone())
+    }
+}
+
+fn render_job(job: &Job, index: usize, shown: bool, cx: &Context<Workspace>) -> AnyElement {
     let id = job.id;
     let failed = job.status == JobStatus::Failed;
+    let waiting = job.status == JobStatus::Waiting;
+    let dragged = DraggedJob {
+        id,
+        label: video_label(job),
+    };
     h_flex()
         .id(("job", job.id.0))
+        .when(waiting, |this| {
+            this.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        })
+        // Dropping a waiting Job here puts it in this Job's place.
+        .drag_over::<DraggedJob>(|style, _, _, cx| {
+            style.border_t_2().border_color(cx.theme().primary)
+        })
+        .on_drop(cx.listener(move |this, dragged: &DraggedJob, _, cx| {
+            this.send(
+                Command::MoveJob {
+                    job: dragged.id,
+                    to: index,
+                },
+                cx,
+            )
+        }))
         .justify_between()
         .px_2()
         .py_1()

@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::StatsEvent;
 use crate::{
     Clock, Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
     FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, LibraryError,
@@ -15,6 +14,7 @@ use crate::{
     TransformInput, TransformOutput, TransformProgress, UploadProgress, UploadSession, UserToken,
     VideoUploader,
 };
+use crate::{JobId, Notification, Notifier, Settings, StatsEvent};
 
 /// A [`Store`] that keeps the Queue in memory.
 ///
@@ -32,6 +32,7 @@ struct State {
     history: Vec<HistoryEntry>,
     library: Option<LibrarySettings>,
     stats_events: Vec<StatsEvent>,
+    settings: Option<Settings>,
     read_error: Option<String>,
     write_error: Option<String>,
 }
@@ -149,6 +150,71 @@ impl Store for InMemoryStore {
         }
         state.stats_events.push(event.clone());
         Ok(())
+    }
+
+    fn save_queue_order(&mut self, order: &[JobId]) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        let mut reordered = Vec::new();
+        for id in order {
+            let Some(job) = state.queue.iter().find(|j| j.id == *id) else {
+                return Err(StoreError::new(format!("no job {id:?}")));
+            };
+            reordered.push(job.clone());
+        }
+        if reordered.len() != state.queue.len() {
+            return Err(StoreError::new("the order leaves out saved Jobs"));
+        }
+        state.queue = reordered;
+        Ok(())
+    }
+
+    fn remove_job(&mut self, id: JobId) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        state.queue.retain(|j| j.id != id);
+        Ok(())
+    }
+
+    fn load_settings(&mut self) -> Result<Option<Settings>, StoreError> {
+        let state = self.state.lock().unwrap();
+        if let Some(details) = &state.read_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        Ok(state.settings.clone())
+    }
+
+    fn save_settings(&mut self, settings: &Settings) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        state.settings = Some(settings.clone());
+        Ok(())
+    }
+}
+
+/// A [`Notifier`] that keeps every notification it was asked to show.
+/// Clones share the same list.
+#[derive(Debug, Default, Clone)]
+pub struct FakeNotifier {
+    sent: Arc<Mutex<Vec<Notification>>>,
+}
+
+impl FakeNotifier {
+    /// Every notification shown so far, oldest first.
+    pub fn sent(&self) -> Vec<Notification> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl Notifier for FakeNotifier {
+    fn notify(&mut self, notification: &Notification) {
+        self.sent.lock().unwrap().push(notification.clone());
     }
 }
 

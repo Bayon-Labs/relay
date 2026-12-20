@@ -11,6 +11,7 @@ use crate::{
     Publisher, PublisherErrorKind, Secrets, Stage, Store, Uploaded, VideoInfo, VideoRef,
 };
 use crate::{FailureCategory, StatsEvent, StatsEventKind};
+use crate::{NoNotifier, Notification, NotificationKind, Notifier, Settings};
 
 /// How long a rate-limited publish waits before it retries.
 pub const PUBLISH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -91,6 +92,24 @@ pub enum Command {
     /// The time an [`Event::RetryLater`] named has come: Jobs waiting for
     /// it carry on.
     RetryDue,
+    /// The Owner dragged a waiting Job to `to`, its new index in the Queue.
+    MoveJob { job: JobId, to: usize },
+    /// The Owner moved a waiting Job one place up with the keyboard: it
+    /// swaps with the waiting Job just before it.
+    MoveJobEarlier(JobId),
+    /// The Owner moved a waiting Job one place down with the keyboard: it
+    /// swaps with the waiting Job just after it.
+    MoveJobLater(JobId),
+    /// The Owner cancelled a waiting or running Job. A Job publishing can't
+    /// be cancelled; one waiting to publish goes back to Review.
+    CancelJob(JobId),
+    /// The Owner removed a Job from the Queue, cancelling it first if it's
+    /// running. History keeps what it published.
+    RemoveJob(JobId),
+    /// The Owner set their Channel's TikTok handle; empty clears it.
+    SetChannel { handle: String },
+    /// The Owner turned notifications on or off.
+    SetNotifications { enabled: bool },
 }
 
 /// What changed after a [`Command`].
@@ -143,6 +162,15 @@ pub enum Event {
     RetryLater {
         at: std::time::SystemTime,
     },
+    /// Waiting Jobs changed places in the Queue.
+    QueueReordered,
+    /// A running or waiting Job was cancelled: the app should stop any work
+    /// it's doing for it. Its reports are ignored from now on.
+    JobCancelled(JobId),
+    /// A Job left the Queue.
+    JobRemoved(JobId),
+    /// The Owner's settings changed.
+    SettingsChanged,
 }
 
 /// A snapshot of everything the app renders.
@@ -167,6 +195,8 @@ pub struct ReadModel {
     /// What happened in the pipeline, oldest first: Stats are computed from
     /// these with [`ReadModel::stats`].
     pub stats_events: Vec<StatsEvent>,
+    /// The Owner's Channel and notification settings.
+    pub settings: Settings,
 }
 
 impl ReadModel {
@@ -175,6 +205,34 @@ impl ReadModel {
     pub fn target_page(&self, job: &Job) -> Option<&Page> {
         let id = job.page.as_ref().or(self.facebook.default_page.as_ref())?;
         self.facebook.pages.iter().find(|p| p.id == *id)
+    }
+
+    /// The author of `job`'s video, if a Channel is set and it isn't the
+    /// Owner's: shown as a warning at Review.
+    pub fn other_author<'a>(&self, job: &'a Job) -> Option<&'a str> {
+        self.settings.other_author(&job.info.as_ref()?.author)
+    }
+
+    /// The Job ready for Review after `current`, wrapping round to the
+    /// first; from none or a Job not ready, the first one ready.
+    pub fn next_for_review(&self, current: Option<JobId>) -> Option<JobId> {
+        step_through(self.ready_for_review(), current)
+    }
+
+    /// The Job ready for Review before `current`, wrapping round to the
+    /// last; from none or a Job not ready, the last one ready.
+    pub fn previous_for_review(&self, current: Option<JobId>) -> Option<JobId> {
+        let mut ready = self.ready_for_review();
+        ready.reverse();
+        step_through(ready, current)
+    }
+
+    fn ready_for_review(&self) -> Vec<JobId> {
+        self.queue
+            .iter()
+            .filter(|j| j.status == JobStatus::ReadyForReview)
+            .map(|j| j.id)
+            .collect()
     }
 
     /// One banner per way Jobs have failed, in Queue order: Jobs that failed
@@ -201,6 +259,14 @@ impl ReadModel {
             }
         }
         banners
+    }
+}
+
+fn step_through(ids: Vec<JobId>, current: Option<JobId>) -> Option<JobId> {
+    let at = current.and_then(|c| ids.iter().position(|&id| id == c));
+    match at {
+        Some(i) => ids.get(i + 1).or(ids.first()).copied(),
+        None => ids.first().copied(),
     }
 }
 
@@ -245,6 +311,8 @@ pub struct Pipeline<S: Store> {
     /// The Job whose publish is checking whether its Reel was already
     /// posted ([`PublishPhase::Recover`]).
     recovering: Option<JobId>,
+    /// Shows macOS notifications when the Owner has them on.
+    notifier: Box<dyn Notifier>,
 }
 
 impl<S: Store> Pipeline<S> {
@@ -279,6 +347,13 @@ impl<S: Store> Pipeline<S> {
             alerts.push(Failure::stats_not_loaded(error));
             Vec::new()
         });
+        let settings = match store.load_settings() {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(error) => {
+                alerts.push(Failure::settings_not_loaded(error));
+                Settings::default()
+            }
+        };
         Ok(Self {
             store,
             model: ReadModel {
@@ -291,6 +366,7 @@ impl<S: Store> Pipeline<S> {
                 history,
                 library: LibraryModel::default(),
                 stats_events,
+                settings,
             },
             next_id,
             facebook: None,
@@ -299,6 +375,7 @@ impl<S: Store> Pipeline<S> {
             clock: Box::new(SystemClock),
             started: std::collections::HashMap::new(),
             recovering: None,
+            notifier: Box::new(NoNotifier),
         })
     }
 
@@ -376,6 +453,12 @@ impl<S: Store> Pipeline<S> {
 
     /// Sets the clock scheduled times are checked against and Stats events
     /// are stamped by. The Mac's clock unless set.
+    /// Attaches the notifier that shows the Owner's notifications.
+    pub fn with_notifier(mut self, notifier: impl Notifier + 'static) -> Self {
+        self.notifier = Box::new(notifier);
+        self
+    }
+
     pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
         self.clock = Box::new(clock);
         self
@@ -504,6 +587,19 @@ impl<S: Store> Pipeline<S> {
                 vec![Event::LibraryChanged]
             }
             Command::RetryDue => Vec::new(),
+            Command::MoveJob { job, to } => self.move_job(job, to),
+            Command::MoveJobEarlier(job) => self.move_next_to(job, false),
+            Command::MoveJobLater(job) => self.move_next_to(job, true),
+            Command::CancelJob(job) => self.cancel_job(job),
+            Command::RemoveJob(job) => self.remove_job(job),
+            Command::SetChannel { handle } => self.save_settings(Settings {
+                channel: Settings::handle(&handle),
+                ..self.model.settings.clone()
+            }),
+            Command::SetNotifications { enabled } => self.save_settings(Settings {
+                notifications: enabled,
+                ..self.model.settings.clone()
+            }),
         }
     }
 
@@ -650,8 +746,45 @@ impl<S: Store> Pipeline<S> {
         events.extend(self.save(index));
         if ready {
             events.push(Event::ReadyForReview(id));
+            let body = self.video_line(index);
+            self.show(
+                NotificationKind::ReadyForReview,
+                id,
+                "Ready for Review".into(),
+                body,
+            );
         }
         events
+    }
+
+    /// A line about the Job at `index`'s video for a notification.
+    fn video_line(&self, index: usize) -> String {
+        let job = &self.model.queue[index];
+        let first = job
+            .info
+            .as_ref()
+            .and_then(|i| i.description.lines().find(|l| !l.trim().is_empty()))
+            .map(str::trim);
+        match first {
+            Some(line) if line.chars().count() > 80 => {
+                format!("{}…", line.chars().take(79).collect::<String>())
+            }
+            Some(line) => line.to_owned(),
+            None => job.source_url.clone(),
+        }
+    }
+
+    /// Shows a notification, if the Owner has them on.
+    fn show(&mut self, kind: NotificationKind, job: JobId, title: String, body: String) {
+        if !self.model.settings.notifications {
+            return;
+        }
+        self.notifier.notify(&Notification {
+            kind,
+            job,
+            title,
+            body,
+        });
     }
 
     /// The running Job at `index` failed its Stage.
@@ -668,6 +801,12 @@ impl<S: Store> Pipeline<S> {
         let id = job.id;
         let mut events = vec![Event::JobChanged(id)];
         events.extend(self.save(index));
+        self.show(
+            NotificationKind::Failed,
+            id,
+            failure.title.clone(),
+            failure.cause.clone(),
+        );
         events.push(self.alert(failure));
         events
     }
@@ -699,7 +838,18 @@ impl<S: Store> Pipeline<S> {
                     job: report.job,
                     download,
                 });
-                let mut events = self.advance(index);
+                let mut events = Vec::new();
+                let job = &self.model.queue[index];
+                if let (Some(author), Some(channel)) =
+                    (self.model.other_author(job), &self.model.settings.channel)
+                {
+                    let notice = Notice::NotFromChannel {
+                        author: author.trim_start_matches('@').to_owned(),
+                        channel: channel.clone(),
+                    };
+                    events.push(self.notify(notice));
+                }
+                events.extend(self.advance(index));
                 events.extend(recorded);
                 events.extend(self.on_library(|lib, _, model| lib.check(model)));
                 events
@@ -800,7 +950,7 @@ impl<S: Store> Pipeline<S> {
     /// Stage again; earlier Stages aren't redone.
     fn retry(&mut self, index: usize) -> Vec<Event> {
         let job = &mut self.model.queue[index];
-        if job.status != JobStatus::Failed {
+        if !matches!(job.status, JobStatus::Failed | JobStatus::Cancelled) {
             return Vec::new();
         }
         job.status = JobStatus::Waiting;
@@ -1235,7 +1385,136 @@ impl<S: Store> Pipeline<S> {
             Err(error) => events.push(self.alert(Failure::history_not_saved(error))),
         }
         events.push(Event::Published(id));
+        let title = match self.model.queue[index].post.as_ref() {
+            Some(post) if post.scheduled => format!("Scheduled on {}", self.page_name(index)),
+            _ => format!("Published to {}", self.page_name(index)),
+        };
+        let body = self.video_line(index);
+        self.show(NotificationKind::Published, id, title, body);
         events
+    }
+
+    /// Moves the waiting Job `id` to index `to` in the Queue.
+    fn move_job(&mut self, id: JobId, to: usize) -> Vec<Event> {
+        let Some(from) = self.waiting(id) else {
+            return Vec::new();
+        };
+        let to = to.min(self.model.queue.len() - 1);
+        if from == to {
+            return Vec::new();
+        }
+        let before = self.model.queue.clone();
+        let job = self.model.queue.remove(from);
+        self.model.queue.insert(to, job);
+        self.save_order(before)
+    }
+
+    /// Swaps the waiting Job `id` with the Job just after it (`later`) or
+    /// just before it, if that one is waiting too.
+    fn move_next_to(&mut self, id: JobId, later: bool) -> Vec<Event> {
+        let Some(from) = self.waiting(id) else {
+            return Vec::new();
+        };
+        let neighbour = if later {
+            Some(from + 1).filter(|&i| i < self.model.queue.len())
+        } else {
+            from.checked_sub(1)
+        };
+        let Some(other) = neighbour else {
+            return Vec::new();
+        };
+        if self.model.queue[other].status != JobStatus::Waiting {
+            return Vec::new();
+        }
+        let before = self.model.queue.clone();
+        self.model.queue.swap(from, other);
+        self.save_order(before)
+    }
+
+    /// The index of `id` if it's waiting its turn.
+    fn waiting(&self, id: JobId) -> Option<usize> {
+        self.job_index(id)
+            .filter(|&i| self.model.queue[i].status == JobStatus::Waiting)
+    }
+
+    /// Saves the Queue's new order, or puts back the `before` order and
+    /// alerts if it can't be saved.
+    fn save_order(&mut self, before: Vec<Job>) -> Vec<Event> {
+        let order: Vec<JobId> = self.model.queue.iter().map(|j| j.id).collect();
+        match self.store.save_queue_order(&order) {
+            Ok(()) => vec![Event::QueueReordered],
+            Err(error) => {
+                self.model.queue = before;
+                vec![self.alert(Failure::queue_order_not_saved(error))]
+            }
+        }
+    }
+
+    /// Stops a waiting or running Job. A Job waiting to publish with nothing
+    /// uploaded goes back to Review instead, so it never publishes without
+    /// the Owner pressing Publish again.
+    fn cancel_job(&mut self, id: JobId) -> Vec<Event> {
+        let Some(index) = self.job_index(id) else {
+            return Vec::new();
+        };
+        let job = &mut self.model.queue[index];
+        match (job.stage, job.status) {
+            (Stage::Publish, JobStatus::Running) => {
+                return vec![self.notify(Notice::PublishCantBeCancelled)];
+            }
+            (Stage::Publish, JobStatus::Waiting) if job.uploaded.is_none() => {
+                job.stage = Stage::Review;
+                job.status = JobStatus::ReadyForReview;
+            }
+            (_, JobStatus::Waiting | JobStatus::Running) => job.status = JobStatus::Cancelled,
+            _ => return Vec::new(),
+        }
+        job.failure = None;
+        job.download = None;
+        job.upload = None;
+        job.retry_at = None;
+        self.started.remove(&id);
+        if self.recovering == Some(id) {
+            self.recovering = None;
+        }
+        let mut events = vec![Event::JobChanged(id), Event::JobCancelled(id)];
+        events.extend(self.save(index));
+        events
+    }
+
+    /// Takes a Job out of the Queue, cancelling it first if it's running.
+    fn remove_job(&mut self, id: JobId) -> Vec<Event> {
+        let Some(index) = self.job_index(id) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if self.model.queue[index].status == JobStatus::Running {
+            events = self.cancel_job(id);
+            if self.model.queue[index].status == JobStatus::Running {
+                return events;
+            }
+        }
+        if let Err(error) = self.store.remove_job(id) {
+            events.push(self.alert(Failure::queue_order_not_saved(error)));
+            return events;
+        }
+        self.model.queue.remove(index);
+        self.started.remove(&id);
+        events.push(Event::JobRemoved(id));
+        events
+    }
+
+    fn save_settings(&mut self, settings: Settings) -> Vec<Event> {
+        if settings == self.model.settings {
+            return Vec::new();
+        }
+        match self.store.save_settings(&settings) {
+            Ok(()) => {
+                self.model.settings = settings;
+                vec![Event::SettingsChanged]
+            }
+            Err(error) => vec![self.alert(Failure::settings_not_saved(error))],
+        }
     }
 
     fn notify(&mut self, notice: Notice) -> Event {

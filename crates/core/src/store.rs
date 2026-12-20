@@ -1,4 +1,4 @@
-use crate::{FacebookRecord, HistoryEntry, Job, LibrarySettings, StatsEvent};
+use crate::{FacebookRecord, HistoryEntry, Job, JobId, LibrarySettings, Settings, StatsEvent};
 
 /// Persists the Queue. Implemented by the SQLite adapter, and by
 /// [`crate::fakes::InMemoryStore`] in tests.
@@ -27,6 +27,14 @@ pub trait Store: Send {
     fn load_stats_events(&mut self) -> Result<Vec<StatsEvent>, StoreError>;
     /// Records a stats event.
     fn append_stats_event(&mut self, event: &StatsEvent) -> Result<(), StoreError>;
+    /// Saves a new Queue order: `order` holds every saved Job's ID once.
+    fn save_queue_order(&mut self, order: &[JobId]) -> Result<(), StoreError>;
+    /// Deletes a Job from the saved Queue. History keeps what it published.
+    fn remove_job(&mut self, id: JobId) -> Result<(), StoreError>;
+    /// The Owner's settings; `None` if never saved.
+    fn load_settings(&mut self) -> Result<Option<Settings>, StoreError>;
+    /// Replaces the saved settings.
+    fn save_settings(&mut self, settings: &Settings) -> Result<(), StoreError>;
 }
 
 /// A Store failure, carrying the raw error for "Show details". The core turns

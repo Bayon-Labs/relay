@@ -18,6 +18,7 @@ use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -195,11 +196,41 @@ pub fn classify_error(output: &str) -> FetchErrorKind {
     }
 }
 
+/// Stops the yt-dlp run of a [`YtDlpFetcher`] when the Owner cancels its
+/// Job; the fetch then fails and its report is ignored. Clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct FetchStopper {
+    /// The running yt-dlp's process ID, until it's waited for.
+    running: Arc<Mutex<Option<u32>>>,
+}
+
+impl FetchStopper {
+    /// Stops the yt-dlp running now, if any.
+    pub fn stop(&self) {
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pid) = *running {
+            // Still held, so the process hasn't been waited for and its ID
+            // can't have been reused.
+            let _ = Command::new("kill")
+                .arg(pid.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    fn set(&self, pid: Option<u32>) {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = pid;
+    }
+}
+
 /// Fetches with the managed yt-dlp into the Library folder.
 pub struct YtDlpFetcher {
     yt_dlp: PathBuf,
     ffmpeg: PathBuf,
     library: PathBuf,
+    stopper: FetchStopper,
 }
 
 impl YtDlpFetcher {
@@ -212,7 +243,14 @@ impl YtDlpFetcher {
             yt_dlp: yt_dlp.into(),
             ffmpeg: ffmpeg.into(),
             library: library.into(),
+            stopper: FetchStopper::default(),
         }
+    }
+
+    /// Lets `stopper` stop this fetcher's runs.
+    pub fn with_stopper(mut self, stopper: FetchStopper) -> Self {
+        self.stopper = stopper;
+        self
     }
 
     /// Uses the tools `tools` manages.
@@ -288,6 +326,7 @@ impl Fetcher for YtDlpFetcher {
                 )
             })?;
 
+        self.stopper.set(Some(child.id()));
         let mut stderr = child.stderr.take().expect("stderr is piped");
         let errors = std::thread::spawn(move || {
             let mut text = String::new();
@@ -301,6 +340,7 @@ impl Fetcher for YtDlpFetcher {
                 progress(p);
             }
         }
+        self.stopper.set(None);
         let status = child.wait().map_err(|e| {
             FetchError::new(
                 FetchErrorKind::Unknown,

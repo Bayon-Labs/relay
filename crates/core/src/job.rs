@@ -44,6 +44,9 @@ pub enum JobStatus {
     Failed,
     /// Done: published to its Page; the Job's `post` says where.
     Published,
+    /// The Owner cancelled it before it finished its Stage. Retry runs that
+    /// Stage again.
+    Cancelled,
 }
 
 /// A video's language, as far as vidpipe can tell from its Description.

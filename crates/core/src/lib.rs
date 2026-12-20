@@ -14,12 +14,14 @@ mod job;
 mod library;
 mod link;
 mod notice;
+mod notifier;
 mod pipeline;
 mod publish;
 mod publisher;
 mod reel;
 mod schedule;
 mod secrets;
+mod settings;
 mod stats;
 mod store;
 mod tools;
@@ -40,6 +42,7 @@ pub use library::{
     LibraryModel, LibrarySettings, human_size,
 };
 pub use notice::Notice;
+pub use notifier::{NoNotifier, Notification, NotificationKind, Notifier};
 pub use pipeline::{Banner, Command, Event, PUBLISH_RETRY_DELAY, Pipeline, ReadModel};
 pub use publish::{
     HistoryEntry, PostType, PostedVideo, PublishErrorKind, PublishPhase, PublishReport,
@@ -56,6 +59,7 @@ pub use schedule::{
     SystemClock, UPLOAD_ALLOWANCE,
 };
 pub use secrets::{SecretKey, Secrets, SecretsError};
+pub use settings::Settings;
 pub use stats::{
     FailureCategory, FailureCount, LibraryUsagePoint, Stats, StatsBucket, StatsEvent,
     StatsEventKind, StatsPeriod,

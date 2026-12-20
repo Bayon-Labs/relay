@@ -10,8 +10,8 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use vidpipe_core::FailureCategory;
 use vidpipe_core::{
     FacebookAccount, FacebookRecord, Failure, HistoryEntry, Job, JobId, JobStatus, Language,
-    LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Stage, StatsEvent,
-    StatsEventKind, Store, StoreError, UploadSession, Uploaded, VideoInfo, VideoRef,
+    LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Settings, Stage,
+    StatsEvent, StatsEventKind, Store, StoreError, UploadSession, Uploaded, VideoInfo, VideoRef,
 };
 
 /// Schema migrations, applied in order. Index + 1 is the `user_version`.
@@ -100,6 +100,13 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE jobs ADD COLUMN uploaded_kind TEXT;
      ALTER TABLE jobs ADD COLUMN uploaded_id   TEXT;
      ALTER TABLE jobs ADD COLUMN uploaded_url  TEXT;",
+    // 9, Queue controls (#14): the Owner's Channel handle and whether
+    // notifications are on.
+    "CREATE TABLE settings (
+        id            INTEGER PRIMARY KEY CHECK (id = 1),
+        channel       TEXT,
+        notifications INTEGER NOT NULL
+     );",
 ];
 
 const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
@@ -293,6 +300,54 @@ impl Store for SqliteStore {
                 job.id.0
             )));
         }
+        Ok(())
+    }
+
+    fn save_queue_order(&mut self, order: &[JobId]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(raw)?;
+        {
+            let mut update = tx
+                .prepare("UPDATE jobs SET position = ?2 WHERE id = ?1")
+                .map_err(raw)?;
+            for (position, id) in order.iter().enumerate() {
+                let changed = update
+                    .execute(params![id.0 as i64, position as i64 + 1])
+                    .map_err(raw)?;
+                if changed != 1 {
+                    return Err(StoreError::new(format!("no saved job {}", id.0)));
+                }
+            }
+        }
+        tx.commit().map_err(raw)
+    }
+
+    fn remove_job(&mut self, id: JobId) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM jobs WHERE id = ?1", params![id.0 as i64])
+            .map_err(raw)?;
+        Ok(())
+    }
+
+    fn load_settings(&mut self) -> Result<Option<Settings>, StoreError> {
+        self.conn
+            .query_row("SELECT channel, notifications FROM settings", [], |row| {
+                Ok(Settings {
+                    channel: row.get(0)?,
+                    notifications: row.get::<_, i64>(1)? != 0,
+                })
+            })
+            .optional()
+            .map_err(raw)
+    }
+
+    fn save_settings(&mut self, settings: &Settings) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO settings (id, channel, notifications) VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET channel = ?1, notifications = ?2",
+                params![settings.channel, i64::from(settings.notifications)],
+            )
+            .map_err(raw)?;
         Ok(())
     }
 
@@ -736,6 +791,7 @@ fn status_to_column(status: JobStatus) -> &'static str {
         JobStatus::ReadyForReview => "ready_for_review",
         JobStatus::Failed => "failed",
         JobStatus::Published => "published",
+        JobStatus::Cancelled => "cancelled",
     }
 }
 
@@ -746,6 +802,7 @@ fn status_from_column(value: &str) -> Result<JobStatus, StoreError> {
         "ready_for_review" => Ok(JobStatus::ReadyForReview),
         "failed" => Ok(JobStatus::Failed),
         "published" => Ok(JobStatus::Published),
+        "cancelled" => Ok(JobStatus::Cancelled),
         other => Err(corrupt("status", other)),
     }
 }
