@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime};
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use vidpipe_core::FailureCategory;
 use vidpipe_core::{
-    FacebookAccount, FacebookRecord, Failure, HistoryEntry, Job, JobId, JobStatus, Language,
-    LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Settings, Stage,
-    StatsEvent, StatsEventKind, Store, StoreError, UploadSession, Uploaded, VideoInfo, VideoRef,
+    FacebookAccount, FacebookRecord, Failure, FailureKind, HistoryEntry, Job, JobId, JobStatus,
+    Language, LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Settings,
+    Stage, StatsEvent, StatsEventKind, Store, StoreError, UploadSession, Uploaded, VideoInfo,
+    VideoRef,
 };
 
 /// Schema migrations, applied in order. Index + 1 is the `user_version`.
@@ -107,6 +108,9 @@ const MIGRATIONS: &[&str] = &[
         channel       TEXT,
         notifications INTEGER NOT NULL
      );",
+    // 10, Code review: the failure's category (`FailureKind::code`), so
+    // banners and waiting Jobs don't depend on the failure's wording.
+    "ALTER TABLE jobs ADD COLUMN failure_kind TEXT;",
 ];
 
 const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
@@ -114,7 +118,7 @@ const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
     info_size, info_language, info_file, info_poster,
     failure_title, failure_cause, failure_action, failure_details,
     page_id, post_type, post_video_id, post_link, post_published_ms,
-    publish_at_ms, post_scheduled, uploaded_kind, uploaded_id, uploaded_url";
+    publish_at_ms, post_scheduled, uploaded_kind, uploaded_id, uploaded_url, failure_kind";
 
 pub struct SqliteStore {
     conn: Connection,
@@ -258,7 +262,8 @@ impl Store for SqliteStore {
                     failure_details = ?19, page_id = ?20, post_type = ?21,
                     post_video_id = ?22, post_link = ?23, post_published_ms = ?24,
                     publish_at_ms = ?25, post_scheduled = ?26,
-                    uploaded_kind = ?27, uploaded_id = ?28, uploaded_url = ?29
+                    uploaded_kind = ?27, uploaded_id = ?28, uploaded_url = ?29,
+                    failure_kind = ?30
                  WHERE id = ?1",
                 params![
                     job.id.0 as i64,
@@ -291,6 +296,7 @@ impl Store for SqliteStore {
                     uploaded_kind,
                     uploaded_id,
                     uploaded_url,
+                    failure.map(|f| f.kind.code()),
                 ],
             )
             .map_err(raw)?;
@@ -665,6 +671,7 @@ struct SavedJob {
     uploaded_kind: Option<String>,
     uploaded_id: Option<String>,
     uploaded_url: Option<String>,
+    failure_kind: Option<String>,
 }
 
 impl SavedJob {
@@ -701,6 +708,7 @@ impl SavedJob {
             uploaded_kind: row.get(27)?,
             uploaded_id: row.get(28)?,
             uploaded_url: row.get(29)?,
+            failure_kind: row.get(30)?,
         })
     }
 
@@ -724,6 +732,10 @@ impl SavedJob {
             title,
             cause: self.failure_cause.unwrap_or_default(),
             action: self.failure_action.unwrap_or_default(),
+            kind: self
+                .failure_kind
+                .as_deref()
+                .map_or(FailureKind::Other, FailureKind::from_code),
             details: self.failure_details.unwrap_or_default(),
         });
         let mut job = Job::new(

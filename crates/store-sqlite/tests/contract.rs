@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use vidpipe_core::{
-    Failure, Job, JobId, JobStatus, Language, LibrarySettings, Stage, Store, VideoInfo, VideoRef,
+    Failure, FailureKind, FetchErrorKind, Job, JobId, JobStatus, Language, LibrarySettings,
+    PublishErrorKind, Stage, Store, VideoInfo, VideoRef,
 };
 use vidpipe_store_sqlite::SqliteStore;
 
@@ -162,9 +163,22 @@ fn every_stage_and_status_and_the_fetched_info_survive_a_reopen() {
         title: "TikTok download failed".into(),
         cause: "TikTok may have changed its site.".into(),
         action: "Update tools, then retry".into(),
+        kind: FailureKind::Fetch(FetchErrorKind::ToolBroken),
         details: "ERROR: [TikTok] 5: Unable to extract".into(),
     });
-    cases.push(failed);
+    cases.push(failed.clone());
+    // Each failure category round-trips.
+    let kinds = [
+        FailureKind::Other,
+        FailureKind::Publish(PublishErrorKind::ReelDailyLimit),
+        FailureKind::Publish(PublishErrorKind::Offline),
+    ];
+    for (n, kind) in kinds.into_iter().enumerate() {
+        let mut other = failed.clone();
+        other.id = JobId(20 + n as u64);
+        other.failure.as_mut().unwrap().kind = kind;
+        cases.push(other);
+    }
     // A short link learns its video ID at Fetch.
     let mut resolved = short.clone();
     resolved.id = JobId(6);

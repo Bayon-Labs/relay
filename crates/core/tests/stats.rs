@@ -87,7 +87,7 @@ fn counts_by_day() {
     let pipeline = seeded_pipeline();
     let stats = pipeline
         .read_model()
-        .stats(StatsPeriod::Day, &TimeZone::UTC);
+        .stats(StatsPeriod::Day, &TimeZone::UTC, at(365, 0));
 
     // Every day from the first event to the last, empty days included.
     assert_eq!(stats.buckets.len(), 29);
@@ -127,7 +127,7 @@ fn counts_by_week_start_on_monday() {
     let pipeline = seeded_pipeline();
     let stats = pipeline
         .read_model()
-        .stats(StatsPeriod::Week, &TimeZone::UTC);
+        .stats(StatsPeriod::Week, &TimeZone::UTC, at(365, 0));
 
     let starts: Vec<_> = stats.buckets.iter().map(|b| b.start).collect();
     assert_eq!(
@@ -158,7 +158,7 @@ fn counts_by_month() {
     let pipeline = seeded_pipeline();
     let stats = pipeline
         .read_model()
-        .stats(StatsPeriod::Month, &TimeZone::UTC);
+        .stats(StatsPeriod::Month, &TimeZone::UTC, at(365, 0));
 
     assert_eq!(stats.buckets.len(), 2);
     let january = &stats.buckets[0];
@@ -183,7 +183,9 @@ fn buckets_follow_the_owners_time_zone() {
     let pipeline = seeded_pipeline();
     // In UTC-10, Monday 09:00 UTC is still Sunday 2027-01-03.
     let hawaii = TimeZone::fixed(Offset::constant(-10));
-    let stats = pipeline.read_model().stats(StatsPeriod::Day, &hawaii);
+    let stats = pipeline
+        .read_model()
+        .stats(StatsPeriod::Day, &hawaii, at(365, 0));
 
     assert_eq!(stats.buckets[0].start, date(2027, 1, 3));
     assert_eq!(stats.buckets[0].processed, 1);
@@ -194,7 +196,7 @@ fn averages_download_and_upload_times() {
     let pipeline = seeded_pipeline();
     let stats = pipeline
         .read_model()
-        .stats(StatsPeriod::Month, &TimeZone::UTC);
+        .stats(StatsPeriod::Month, &TimeZone::UTC, at(365, 0));
 
     // (10 + 20 + 30 + 40) / 4 and (30 + 60 + 90) / 3.
     assert_eq!(stats.average_download, Some(Duration::from_secs(25)));
@@ -206,7 +208,7 @@ fn groups_failures_by_category_most_common_first() {
     let pipeline = seeded_pipeline();
     let stats = pipeline
         .read_model()
-        .stats(StatsPeriod::Week, &TimeZone::UTC);
+        .stats(StatsPeriod::Week, &TimeZone::UTC, at(365, 0));
 
     let failures: Vec<_> = stats
         .failures
@@ -224,7 +226,7 @@ fn library_disk_use_over_time() {
     let pipeline = seeded_pipeline();
     let stats = pipeline
         .read_model()
-        .stats(StatsPeriod::Day, &TimeZone::UTC);
+        .stats(StatsPeriod::Day, &TimeZone::UTC, at(365, 0));
 
     let usage: Vec<_> = stats
         .library_usage
@@ -242,7 +244,7 @@ fn no_history_means_empty_stats() {
     let pipeline = Pipeline::open(InMemoryStore::default()).unwrap();
     let stats = pipeline
         .read_model()
-        .stats(StatsPeriod::Day, &TimeZone::UTC);
+        .stats(StatsPeriod::Day, &TimeZone::UTC, at(365, 0));
 
     assert!(stats.buckets.is_empty());
     assert_eq!(stats.average_download, None);
@@ -327,7 +329,7 @@ fn records_library_disk_use_when_it_changes() {
 
     let usage: Vec<_> = pipeline
         .read_model()
-        .stats(StatsPeriod::Day, &TimeZone::UTC)
+        .stats(StatsPeriod::Day, &TimeZone::UTC, at(365, 0))
         .library_usage
         .iter()
         .map(|p| p.bytes)

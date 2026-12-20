@@ -6,9 +6,9 @@ use std::time::{Duration, SystemTime};
 
 use vidpipe_core::fakes::{FakeFetcher, FakeLibraryFiles, InMemoryStore};
 use vidpipe_core::{
-    Command, Event, FetchReport, FetchStep, InstalledTool, Job, JobId, JobStatus, Language,
-    LibrarySettings, PageId, Pipeline, PostType, PublishedPost, Stage, Store, Tool, ToolsReport,
-    VideoInfo, VideoRef,
+    Command, Event, FetchReport, FetchStep, HistoryEntry, InstalledTool, Job, JobId, JobStatus,
+    Language, LibrarySettings, PageId, Pipeline, PostType, PublishedPost, Stage, Store, Tool,
+    ToolsReport, VideoInfo, VideoRef,
 };
 
 const MB: u64 = 1_000_000;
@@ -348,4 +348,55 @@ fn a_file_that_cant_be_deleted_is_reported_in_plain_language() {
         .expect("a plain-language failure");
     assert_eq!(failure.title, "Couldn't clean up the Library");
     assert!(failure.details.contains("Operation not permitted"));
+}
+
+#[test]
+fn cleanup_also_frees_the_files_of_published_jobs_removed_from_the_queue() {
+    let jobs = [
+        job(1, "111", Some(1)),
+        job(2, "222", None),
+        job(3, "333", Some(5)),
+    ];
+    let (pipeline, files, store) = open(&jobs, 400 * MB, 500 * MB);
+    for published in [&jobs[0], &jobs[2]] {
+        store
+            .clone()
+            .append_history(&HistoryEntry {
+                job: published.id,
+                video_id: published.info.as_ref().unwrap().video_id.clone(),
+                source_url: published.source_url.clone(),
+                page: PageId("1".into()),
+                page_name: "Cats".into(),
+                post: published.post.clone().unwrap(),
+            })
+            .unwrap();
+    }
+    // A relaunch reads History back; then the Owner clears published Jobs.
+    let mut pipeline = {
+        drop(pipeline);
+        Pipeline::open(store.clone())
+            .unwrap()
+            .with_library(files.clone(), PathBuf::from("/default"))
+    };
+    pipeline.execute(Command::RemoveJob(JobId(1)));
+    pipeline.execute(Command::RemoveJob(JobId(3)));
+    pipeline.execute(Command::CheckLibrary);
+
+    pipeline.execute(Command::CleanUpLibrary);
+    pipeline.execute(Command::ConfirmCleanup);
+
+    assert_eq!(
+        files.deleted(),
+        vec![
+            file("111.jpg"),
+            file("111.mp4"),
+            file("333.jpg"),
+            file("333.mp4")
+        ],
+        "oldest first, found in the Library by the TikTok video ID"
+    );
+    assert!(
+        files.exists(&file("222.mp4")),
+        "still in the Queue, unpublished"
+    );
 }

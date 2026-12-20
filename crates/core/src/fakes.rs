@@ -948,6 +948,15 @@ impl LibraryFiles for FakeLibraryFiles {
         }
         Ok(())
     }
+    fn files(&mut self, folder: &Path) -> Result<Vec<PathBuf>, LibraryError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .files
+            .keys()
+            .filter(|path| path.parent() == Some(folder))
+            .cloned()
+            .collect())
+    }
 }
 
 /// Does `request` the way the app does: runs it with `publisher`, feeds every

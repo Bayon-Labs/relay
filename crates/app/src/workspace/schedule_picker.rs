@@ -12,7 +12,6 @@ use jiff::tz::TimeZone;
 use vidpipe_core::{Command, JobId, ScheduleWindow};
 
 use super::Workspace;
-use crate::job_view::reviewable;
 
 /// The picker of the Job shown at Review, while it's scheduled.
 pub(super) type SchedulePicker = (JobId, Entity<DatePickerState>, Subscription);
@@ -27,7 +26,7 @@ impl Workspace {
         };
         let shown = self
             .shown_job(pipeline.read_model())
-            .filter(|job| reviewable(job))
+            .filter(|job| job.reviewable())
             .and_then(|job| Some((job.id, job.publish_at?, pipeline.schedule_window(job.id)?)));
         let Some((id, at, range)) = shown else {
             self.schedule = None;

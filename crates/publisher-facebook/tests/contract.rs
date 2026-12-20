@@ -293,3 +293,42 @@ fn a_response_that_is_not_graph_json_is_reported_with_its_status() {
     assert_eq!(error.kind, PublisherErrorKind::Other);
     assert!(error.details.contains("502"), "{}", error.details);
 }
+
+#[test]
+fn page_tokens_in_a_response_that_does_not_decode_never_reach_the_details() {
+    let graph = FakeGraph::start(|_| {
+        ok(
+            r#"{"data":[{"access_token":"EAApage201","name":"Cats","id":201,"tasks":[]}],
+              "paging":{"next":"https://graph.facebook.com/me/accounts?access_token=EAAnext999&after=x"}}"#,
+        )
+    });
+
+    let error = publisher(&graph)
+        .pages(&UserToken("EAAlong".into()))
+        .unwrap_err();
+
+    assert_eq!(error.kind, PublisherErrorKind::Other);
+    for token in ["EAApage201", "EAAnext999", "EAAlong"] {
+        assert!(!error.details.contains(token), "{}", error.details);
+    }
+    assert!(error.details.contains("<redacted>"), "{}", error.details);
+}
+
+#[test]
+fn tokens_in_an_error_body_never_reach_the_details() {
+    let graph = FakeGraph::start(|_| {
+        (
+            500,
+            r#"{"oops":true,"access_token":"EAApage777","url":"/x?access_token=EAAother1&y=1"}"#
+                .into(),
+        )
+    });
+
+    let error = publisher(&graph)
+        .pages(&UserToken("EAAlong".into()))
+        .unwrap_err();
+
+    for token in ["EAApage777", "EAAother1"] {
+        assert!(!error.details.contains(token), "{}", error.details);
+    }
+}

@@ -181,7 +181,7 @@ fn post_anyway_publishes_a_duplicate_on_purpose() {
     }));
     let rows = pipeline
         .read_model()
-        .find_history(&HistoryFilter::default());
+        .find_history_at(&HistoryFilter::default(), pipeline.now());
     let statuses: Vec<_> = rows.iter().map(|r| (r.entry.job, r.status)).collect();
     assert_eq!(
         statuses,
@@ -213,7 +213,7 @@ fn history_lists_newest_first_and_filters_by_text_page_date_and_status() {
     let model = pipeline.read_model();
     let jobs = |filter: HistoryFilter| -> Vec<u64> {
         model
-            .find_history(&filter)
+            .find_history_at(&filter, pipeline.now())
             .iter()
             .map(|r| r.entry.job.0)
             .collect()

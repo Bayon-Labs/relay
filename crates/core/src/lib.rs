@@ -30,20 +30,22 @@ mod transform;
 pub use facebook::{
     FacebookAccount, FacebookModel, FacebookRecord, Page, PageAvailability, PageId,
 };
-pub use failure::Failure;
+pub use failure::{BannerAction, Failure, FailureKind};
 pub use fetch::{
     FetchError, FetchErrorKind, FetchProgress, FetchReport, FetchRequest, FetchStep, FetchedVideo,
     Fetcher, run_fetch,
 };
 pub use history::{HistoryFilter, HistoryRow, HistoryStatus};
-pub use job::{Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
+pub use job::{DisplayStatus, Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
 pub use library::{
     CleanupFile, CleanupPlan, DEFAULT_LIBRARY_CAP, LIBRARY_CAPS, LibraryError, LibraryFiles,
     LibraryModel, LibrarySettings, human_size,
 };
 pub use notice::Notice;
 pub use notifier::{NoNotifier, Notification, NotificationKind, Notifier};
-pub use pipeline::{Banner, Command, Event, PUBLISH_RETRY_DELAY, Pipeline, ReadModel};
+pub use pipeline::{
+    Banner, Command, Event, PUBLISH_RETRY_DELAY, Pipeline, REEL_LIMIT_WINDOW, ReadModel,
+};
 pub use publish::{
     HistoryEntry, PostType, PostedVideo, PublishErrorKind, PublishPhase, PublishReport,
     PublishRequest, PublishStep, PublishedPost, UploadProgress, UploadSession, Uploaded,

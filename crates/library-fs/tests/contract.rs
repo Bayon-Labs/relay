@@ -51,3 +51,24 @@ fn a_failed_delete_keeps_the_raw_error() {
         "{error}"
     );
 }
+
+#[test]
+fn files_lists_the_files_directly_in_the_folder_sorted() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("222.mp4"), b"v").unwrap();
+    std::fs::write(dir.path().join("111.jpg"), b"p").unwrap();
+    std::fs::create_dir(dir.path().join(".vidpipe")).unwrap();
+    std::fs::write(dir.path().join(".vidpipe/part"), b"x").unwrap();
+
+    let mut library = DiskLibrary::new();
+    assert_eq!(
+        library.files(dir.path()).unwrap(),
+        vec![dir.path().join("111.jpg"), dir.path().join("222.mp4")]
+    );
+    assert!(
+        library
+            .files(&dir.path().join("missing"))
+            .unwrap()
+            .is_empty()
+    );
+}

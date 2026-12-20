@@ -28,7 +28,8 @@ pub enum StatsEventKind {
         upload: Duration,
     },
     /// A Job's post was uploaded for Facebook to publish later. It's
-    /// recorded after its `Published` event, so it counts in both.
+    /// recorded after its `Published` event, which counts as published only
+    /// once the scheduled time (kept in History) has passed.
     Scheduled { job: JobId },
     /// A Job's Stage failed.
     Failed {
@@ -246,8 +247,16 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// Aggregates `events` into buckets of `period` in time zone `tz`.
-    pub fn compute(events: &[StatsEvent], period: StatsPeriod, tz: &TimeZone) -> Self {
+    /// Aggregates `events` into buckets of `period` in time zone `tz`, as of
+    /// `now`. A Job in `scheduled` is published at that time, so it counts
+    /// then, and not before.
+    pub fn compute(
+        events: &[StatsEvent],
+        period: StatsPeriod,
+        tz: &TimeZone,
+        now: SystemTime,
+        scheduled: &HashMap<JobId, SystemTime>,
+    ) -> Self {
         let mut stats = Stats::default();
         let bucket_of = |at: SystemTime| -> Option<Date> {
             let timestamp = Timestamp::try_from(at).ok()?;
@@ -258,7 +267,16 @@ impl Stats {
         let mut uploads = Vec::new();
         let mut failures: HashMap<FailureCategory, usize> = HashMap::new();
         for event in events {
-            let Some(start) = bucket_of(event.at) else {
+            let mut at = event.at;
+            if let StatsEventKind::Published { job, .. } = &event.kind
+                && let Some(&time) = scheduled.get(job)
+            {
+                if time > now {
+                    continue;
+                }
+                at = time;
+            }
+            let Some(start) = bucket_of(at) else {
                 continue;
             };
             let bucket = counts
@@ -328,7 +346,14 @@ fn average(durations: &[Duration]) -> Option<Duration> {
 impl ReadModel {
     /// Stats from every recorded event, in buckets of `period` in the
     /// Owner's time zone `tz`.
-    pub fn stats(&self, period: StatsPeriod, tz: &TimeZone) -> Stats {
-        Stats::compute(&self.stats_events, period, tz)
+    /// A scheduled post counts as published once its time has passed `now`.
+    pub fn stats(&self, period: StatsPeriod, tz: &TimeZone, now: SystemTime) -> Stats {
+        let scheduled = self
+            .history
+            .iter()
+            .filter(|e| e.post.scheduled)
+            .map(|e| (e.job, e.post.published_at))
+            .collect();
+        Stats::compute(&self.stats_events, period, tz, now, &scheduled)
     }
 }

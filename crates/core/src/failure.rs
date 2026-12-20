@@ -11,13 +11,86 @@ use crate::{
 
 /// A failure the Owner can see: a plain-language title, the likely cause and
 /// the primary action, with the raw error kept for "Show details".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Failure {
     pub title: String,
     pub cause: String,
     pub action: String,
+    /// Which category of failure this is: banners group by it, and the
+    /// pipeline decides from it whether a Job waits or retries by itself.
+    pub kind: FailureKind,
     /// The raw technical error, shown only under "Show details".
     pub details: String,
+}
+
+/// The category of a [`Failure`], kept alongside its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    Fetch(FetchErrorKind),
+    Publish(PublishErrorKind),
+    Other,
+}
+
+impl FailureKind {
+    /// A stable code, for saving.
+    pub fn code(self) -> String {
+        match self {
+            FailureKind::Fetch(kind) => format!("fetch:{}", kind.code()),
+            FailureKind::Publish(kind) => format!("publish:{}", kind.code()),
+            FailureKind::Other => "other".to_owned(),
+        }
+    }
+
+    /// The kind saved as `code`; anything unknown is [`FailureKind::Other`].
+    pub fn from_code(code: &str) -> Self {
+        let fetch = |c: &str| FetchErrorKind::ALL.into_iter().find(|k| k.code() == c);
+        let publish = |c: &str| PublishErrorKind::ALL.into_iter().find(|k| k.code() == c);
+        match code.split_once(':') {
+            Some(("fetch", c)) => fetch(c).map_or(FailureKind::Other, FailureKind::Fetch),
+            Some(("publish", c)) => publish(c).map_or(FailureKind::Other, FailureKind::Publish),
+            _ => FailureKind::Other,
+        }
+    }
+
+    /// The primary action a banner of this kind offers.
+    pub fn banner_action(self) -> BannerAction {
+        match self {
+            FailureKind::Publish(PublishErrorKind::Offline | PublishErrorKind::RateLimited)
+            | FailureKind::Fetch(FetchErrorKind::Offline) => BannerAction::None,
+            FailureKind::Publish(PublishErrorKind::NotConnected) => BannerAction::ConnectFacebook,
+            FailureKind::Publish(kind) if kind.needs_reconnect() => BannerAction::ReconnectFacebook,
+            FailureKind::Fetch(FetchErrorKind::ToolBroken) => BannerAction::UpdateToolsAndRetry,
+            _ => BannerAction::Retry,
+        }
+    }
+}
+
+/// The button a failure banner offers. The app only renders it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerAction {
+    /// Nothing to press: the Jobs carry on by themselves.
+    None,
+    /// Open Settings to connect Facebook; the Jobs retry once connected.
+    ConnectFacebook,
+    /// Open Settings to log in again; the Jobs retry once connected.
+    ReconnectFacebook,
+    /// Send [`crate::Command::UpdateToolsAndRetry`].
+    UpdateToolsAndRetry,
+    /// Send [`crate::Command::RetryJob`] for each of the banner's Jobs.
+    Retry,
+}
+
+impl BannerAction {
+    /// The button's label, if there is a button.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            BannerAction::None => None,
+            BannerAction::ConnectFacebook => Some("Connect Facebook"),
+            BannerAction::ReconnectFacebook => Some("Reconnect Facebook"),
+            BannerAction::UpdateToolsAndRetry => Some("Update tools & retry"),
+            BannerAction::Retry => Some("Retry"),
+        }
+    }
 }
 
 impl Failure {
@@ -28,6 +101,7 @@ impl Failure {
                     or the disk may be full or unavailable."
                 .into(),
             action: "Quit and reopen vidpipe".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -39,6 +113,7 @@ impl Failure {
                     The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then paste the links again".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -50,6 +125,7 @@ impl Failure {
                     The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then try again".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -61,6 +137,7 @@ impl Failure {
                     settings are back to their defaults for now."
                 .into(),
             action: "Quit and reopen vidpipe; if it keeps happening, check the disk".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -72,6 +149,7 @@ impl Failure {
                     The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then change the setting again".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -83,6 +161,7 @@ impl Failure {
                     may repeat a Stage it already finished. The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -94,16 +173,17 @@ impl Failure {
             title: title.into(),
             cause: cause.into(),
             action: action.into(),
+            kind: FailureKind::Fetch(error.kind),
             details: error.details,
         }
     }
 
     /// The Fetch failure category this is, if it is one.
-    pub(crate) fn fetch_kind(&self) -> Option<FetchErrorKind> {
-        FetchErrorKind::ALL.into_iter().find(|&kind| {
-            let (title, cause, action) = fetch_message(kind);
-            self.title == title && self.cause == cause && self.action == action
-        })
+    pub fn fetch_kind(&self) -> Option<FetchErrorKind> {
+        match self.kind {
+            FailureKind::Fetch(kind) => Some(kind),
+            _ => None,
+        }
     }
 
     pub(crate) fn transform_failed(name: &str, error: TransformError) -> Self {
@@ -111,6 +191,7 @@ impl Failure {
             title: format!("{name} failed"),
             cause: format!("The {name} Transform couldn't finish this video."),
             action: "Retry".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -156,6 +237,7 @@ impl Failure {
             title,
             cause,
             action: action.to_owned(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -165,6 +247,7 @@ impl Failure {
             title: "Facebook isn't available".into(),
             cause: "vidpipe started without its Facebook connection.".into(),
             action: "Quit and reopen vidpipe".into(),
+            kind: FailureKind::Other,
             details: "Pipeline opened without Facebook ports".into(),
         }
     }
@@ -176,6 +259,7 @@ impl Failure {
             action: "Copy the App ID from your app's Settings > Basic page on \
                      developers.facebook.com"
                 .into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -187,6 +271,7 @@ impl Failure {
             action: "Copy the App Secret from your app's Settings > Basic page on \
                      developers.facebook.com"
                 .into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -200,6 +285,7 @@ impl Failure {
             action: "Follow the setup steps in Settings > Facebook, then save the App ID \
                      and App Secret"
                 .into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -211,6 +297,7 @@ impl Failure {
                     The Keychain may be locked, or access was denied."
                 .into(),
             action: "Unlock your Keychain, allow vidpipe access, then try again".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -222,6 +309,7 @@ impl Failure {
                     The Keychain may be locked, or access was denied."
                 .into(),
             action: "Unlock your Keychain, allow vidpipe access, then try again".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -231,7 +319,57 @@ impl Failure {
             title: "Facebook login didn't finish".into(),
             cause: cause.into(),
             action: "Click Connect Facebook to try again".into(),
+            kind: FailureKind::Other,
             details,
+        }
+    }
+
+    /// The loopback redirect the Facebook login returns to couldn't listen.
+    pub fn login_port_unavailable(port: u16, details: String) -> Self {
+        Self {
+            title: "Couldn't start the Facebook login".into(),
+            cause: format!(
+                "vidpipe listens on port {port} for the browser to come back from Facebook, \
+                 and another app is using that port."
+            ),
+            action: "Quit the other app, or restart your Mac, then try again".into(),
+            kind: FailureKind::Other,
+            details,
+        }
+    }
+
+    /// The browser didn't come back from the Facebook login in time.
+    pub fn login_timed_out() -> Self {
+        Self::login_not_finished(
+            "The browser didn't come back from Facebook in time.",
+            "timed out waiting for the loopback redirect".into(),
+        )
+    }
+
+    /// The Facebook login was stopped before the browser came back.
+    pub fn login_cancelled() -> Self {
+        Self::login_not_finished(
+            "The login was stopped before the browser came back.",
+            "loopback redirect cancelled".into(),
+        )
+    }
+
+    /// The loopback redirect failed while waiting for the browser.
+    pub fn login_redirect_failed(details: String) -> Self {
+        Self::login_not_finished(
+            "vidpipe couldn't receive the browser's answer from Facebook.",
+            details,
+        )
+    }
+
+    /// vidpipe's saved data at `path` couldn't be opened at launch.
+    pub fn store_not_opened(path: &std::path::Path, error: StoreError) -> Self {
+        Self {
+            title: "Couldn't open vidpipe's saved data".into(),
+            cause: format!("The database at {} couldn't be opened.", path.display()),
+            action: "Quit and reopen vidpipe".into(),
+            kind: FailureKind::Other,
+            details: error.details,
         }
     }
 
@@ -240,6 +378,7 @@ impl Failure {
             title: "Couldn't load the Facebook connection".into(),
             cause: "vidpipe's saved data couldn't be read, so your Pages aren't shown.".into(),
             action: "Quit and reopen vidpipe".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -250,6 +389,7 @@ impl Failure {
             cause: "vidpipe couldn't write its saved data. The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then try again".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -270,8 +410,7 @@ impl Failure {
             ),
             PublisherErrorKind::InvalidToken => (
                 "Your Facebook connection has expired",
-                "Facebook no longer accepts vidpipe's login. It lasts about 60 days, and ends \
-                 sooner if you change your Facebook password or remove the app.",
+                LOGIN_ENDED,
                 "Click Connect Facebook to log in again",
             ),
             PublisherErrorKind::PermissionMissing => (
@@ -281,15 +420,13 @@ impl Failure {
                 "Click Connect Facebook and allow every permission vidpipe asks for",
             ),
             PublisherErrorKind::RateLimited => (
-                "Facebook asked vidpipe to slow down",
+                SLOW_DOWN,
                 "Too many requests were made to Facebook in a short time.",
                 "Wait a few minutes, then try again",
             ),
-            PublisherErrorKind::ReelLimitReached => (
-                "The Page has reached its Reel limit",
-                "Facebook allows 30 Reels a day from apps like vidpipe on each Page.",
-                "Try again tomorrow, or publish it as a Page Video",
-            ),
+            PublisherErrorKind::ReelLimitReached => {
+                publish_message(PublishErrorKind::ReelDailyLimit)
+            }
             PublisherErrorKind::VideoRejected => (
                 "Facebook rejected the video",
                 "Facebook didn't accept this video.",
@@ -305,6 +442,7 @@ impl Failure {
             title: title.into(),
             cause: cause.into(),
             action: action.into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -320,6 +458,7 @@ impl Failure {
             title: title.replace("{page}", page_name),
             cause: cause.into(),
             action: action.into(),
+            kind: FailureKind::Publish(kind),
             details,
         }
     }
@@ -331,6 +470,7 @@ impl Failure {
                     for now. Your Queue and History aren't affected."
                 .into(),
             action: "Quit and reopen vidpipe".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -342,16 +482,17 @@ impl Failure {
                     miss it. The Job itself goes on. The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
 
     /// The publish failure category this is, if it is one.
     pub fn publish_kind(&self) -> Option<PublishErrorKind> {
-        PublishErrorKind::ALL.into_iter().find(|&kind| {
-            let (_, cause, action) = publish_message(kind);
-            self.cause == cause && self.action == action
-        })
+        match self.kind {
+            FailureKind::Publish(kind) => Some(kind),
+            _ => None,
+        }
     }
 
     /// vidpipe quit while a Page Video was being posted, so it may be on the
@@ -363,6 +504,7 @@ impl Failure {
                     on your Page."
                 .into(),
             action: "Check your Page, then click Retry only if the video isn't there".into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -375,6 +517,7 @@ impl Failure {
                     already be on your Page."
                 .into(),
             action: "Check your Page, then click Retry only if the video isn't there".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -384,6 +527,7 @@ impl Failure {
             title: "Choose a Page first".into(),
             cause: "This Job has no Page to publish to, and no Default Page is set.".into(),
             action: "Choose a Page for this Job, then click Publish".into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -395,6 +539,7 @@ impl Failure {
                     your Mac. The disk may be full or not writable."
                 .into(),
             action: "Free up some disk space. The post link is still on the Job".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -436,6 +581,7 @@ impl Failure {
             title: title.into(),
             cause,
             action: action.into(),
+            kind: FailureKind::Other,
             details: format!(
                 "{kind} scheduled_publish_time {} is outside {}..={} (Unix seconds)",
                 secs(at),
@@ -454,6 +600,7 @@ impl Failure {
                 "This TikTok video is already on {page}. Publishing it again makes a second post."
             ),
             action: "Choose another Page, or press Post anyway to publish it again".into(),
+            kind: FailureKind::Other,
             details: format!(
                 "TikTok video {} was published to Page {} ({}) as {}",
                 earlier.video_id, earlier.page.0, page, earlier.post.link
@@ -466,6 +613,7 @@ impl Failure {
             title: "Couldn't load History".into(),
             cause: "vidpipe couldn't read its saved History from your Mac.".into(),
             action: "Quit and reopen vidpipe. If it keeps happening, check Show details".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
@@ -476,6 +624,7 @@ impl Failure {
             cause: "vidpipe needs to be connected to your Facebook account to list your Pages."
                 .into(),
             action: "Click Connect Facebook".into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -485,6 +634,7 @@ impl Failure {
             title: "That Page isn't listed".into(),
             cause: "The Page isn't one of the Pages Facebook lists for your account.".into(),
             action: "Click Refresh Pages, then choose again".into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -494,6 +644,7 @@ impl Failure {
             title: format!("Can't publish to {page_name}"),
             cause: reason.into(),
             action: "Choose another Page".into(),
+            kind: FailureKind::Other,
             details: String::new(),
         }
     }
@@ -505,10 +656,15 @@ impl Failure {
                     The Keychain may be locked, or access was denied."
                 .into(),
             action: "Unlock your Keychain, allow vidpipe access, then disconnect again".into(),
+            kind: FailureKind::Other,
             details: error.details,
         }
     }
 }
+
+const LOGIN_ENDED: &str = "Facebook no longer accepts vidpipe's login. It lasts about 60 days, \
+                           and ends sooner if you change your Facebook password or remove the app.";
+const SLOW_DOWN: &str = "Facebook asked vidpipe to slow down";
 
 /// Each Fetch failure category's title, likely cause and primary action.
 fn fetch_message(kind: FetchErrorKind) -> (&'static str, &'static str, &'static str) {
@@ -553,8 +709,7 @@ fn publish_message(kind: PublishErrorKind) -> (&'static str, &'static str, &'sta
         ),
         PublishErrorKind::AccessRevoked => (
             "Facebook access has ended",
-            "Facebook no longer accepts vidpipe's login. It lasts about 60 days, and ends \
-             sooner if you change your Facebook password or remove the app.",
+            LOGIN_ENDED,
             "Reconnect Facebook. The Job publishes by itself once you're connected",
         ),
         PublishErrorKind::PermissionMissing => (
@@ -569,7 +724,7 @@ fn publish_message(kind: PublishErrorKind) -> (&'static str, &'static str, &'sta
             "Check Show details for Facebook's reason. Retry if you think it was a mistake",
         ),
         PublishErrorKind::RateLimited => (
-            "Facebook asked vidpipe to slow down",
+            SLOW_DOWN,
             "Too many requests reached Facebook in a short time.",
             "Nothing to do. vidpipe tries again by itself in 10 minutes",
         ),
@@ -577,6 +732,11 @@ fn publish_message(kind: PublishErrorKind) -> (&'static str, &'static str, &'sta
             "Publishing waits for the internet",
             "vidpipe couldn't reach Facebook. Your internet connection may be down.",
             "Check your internet connection. Publishing carries on by itself when it's back",
+        ),
+        PublishErrorKind::ReelDailyLimit => (
+            "The Page has reached its Reel limit",
+            "Facebook allows 30 Reels a day from apps like vidpipe on each Page.",
+            "Nothing to do. vidpipe posts it as a Page Video instead",
         ),
         PublishErrorKind::Unknown => (
             "Couldn't publish to {page}",

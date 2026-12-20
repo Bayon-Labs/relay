@@ -6,13 +6,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use jiff::tz::TimeZone;
 use vidpipe_core::fakes::{
     FakeClock, FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, publish_through,
 };
 use vidpipe_core::{
-    Command, Event, FetchReport, FetchStep, HistoryFilter, HistoryStatus, InstalledTool, JobId,
-    JobStatus, PageId, Pipeline, PostType, PublishReport, PublishRequest, PublishStep,
-    ScheduleWindow, Stage, Tool, ToolsReport,
+    Command, DisplayStatus, Event, FetchReport, FetchStep, HistoryFilter, HistoryStatus,
+    InstalledTool, JobId, JobStatus, PageId, Pipeline, PostType, PublishReport, PublishRequest,
+    PublishStep, ScheduleWindow, Stage, StatsPeriod, Tool, ToolsReport,
 };
 
 const LINK: &str = "https://www.tiktok.com/@owner/video/111";
@@ -350,4 +351,67 @@ fn a_scheduled_post_is_recorded_for_stats_as_scheduled() {
         .map(|e| e.kind.clone())
         .collect();
     assert!(kinds.contains(&vidpipe_core::StatsEventKind::Scheduled { job: JOB }));
+}
+
+#[test]
+fn a_scheduled_post_counts_as_scheduled_and_as_published_only_once_its_time_has_passed() {
+    let world = World::new();
+    let mut pipeline = world.at_review(&video_file("stats-later"), 30);
+    let at = start() + 2 * DAY;
+    schedule(&mut pipeline, Some(at));
+    let request = publishes(&pipeline.execute(Command::Publish(JOB)))
+        .pop()
+        .unwrap();
+    publish_through(&mut pipeline, &mut world.publisher.clone(), request);
+    let stats = |now| {
+        pipeline
+            .read_model()
+            .stats(StatsPeriod::Day, &TimeZone::UTC, now)
+    };
+
+    let before = stats(start());
+    assert_eq!(before.buckets.iter().map(|b| b.scheduled).sum::<usize>(), 1);
+    assert_eq!(
+        before.buckets.iter().map(|b| b.published()).sum::<usize>(),
+        0
+    );
+
+    let after = stats(at + MINUTE);
+    assert_eq!(after.buckets.iter().map(|b| b.scheduled).sum::<usize>(), 1);
+    let published: Vec<_> = after.buckets.iter().filter(|b| b.published() > 0).collect();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].reels, 1);
+    assert_eq!(
+        published[0].start,
+        TimeZone::UTC
+            .to_datetime(jiff::Timestamp::try_from(at).unwrap())
+            .date(),
+        "counted on the day it went out"
+    );
+}
+
+#[test]
+fn a_job_shows_scheduled_until_its_time_then_done_by_the_pipeline_clock() {
+    let world = World::new();
+    let mut pipeline = world.at_review(&video_file("job-status"), 30);
+    let at = start() + DAY;
+    schedule(&mut pipeline, Some(at));
+    let request = publishes(&pipeline.execute(Command::Publish(JOB)))
+        .pop()
+        .unwrap();
+    publish_through(&mut pipeline, &mut world.publisher.clone(), request);
+
+    let status = |p: &Pipeline<InMemoryStore>| p.read_model().queue[0].display_status(p.now());
+    let history = |p: &Pipeline<InMemoryStore>| {
+        p.read_model()
+            .find_history_at(&HistoryFilter::default(), p.now())[0]
+            .status
+    };
+    assert_eq!(status(&pipeline), DisplayStatus::Scheduled);
+    assert_eq!(history(&pipeline), HistoryStatus::Scheduled);
+
+    world.clock.set(at);
+
+    assert_eq!(status(&pipeline), DisplayStatus::Done);
+    assert_eq!(history(&pipeline), HistoryStatus::Published);
 }

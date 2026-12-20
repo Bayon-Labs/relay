@@ -302,7 +302,7 @@ impl Workspace {
                             .child(heading("Connection", cx))
                             .child(connection)
                             .when_some(self.facebook_settings.failure.as_ref(), |this, failure| {
-                                this.child(failure_line(failure, cx))
+                                this.child(failure_line(failure, &self.shown_details, cx))
                             }),
                     )
                     .when(connected, |this| {

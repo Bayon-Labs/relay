@@ -4,10 +4,12 @@
 //! Files of Jobs that aren't published are never deleted, and neither is any
 //! file outside the Library folder.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::pipeline::{Event, ReadModel};
-use crate::{Failure, Job, JobId, JobStatus, Store, StoreError};
+use crate::{Failure, FailureKind, HistoryEntry, Job, JobId, JobStatus, Store, StoreError};
 
 const GB: u64 = 1_000_000_000;
 
@@ -83,6 +85,9 @@ pub trait LibraryFiles: Send {
     fn size(&mut self, file: &Path) -> Option<u64>;
     /// Deletes `file`. A file that's already gone isn't an error.
     fn delete(&mut self, file: &Path) -> Result<(), LibraryError>;
+    /// The files directly in `folder`, sorted by path; none if it doesn't
+    /// exist yet.
+    fn files(&mut self, folder: &Path) -> Result<Vec<PathBuf>, LibraryError>;
 }
 
 /// A file store failure, carrying the raw error for "Show details".
@@ -213,29 +218,54 @@ impl Library {
             model.library.cleanup = None;
             return events;
         }
-        let mut published: Vec<&Job> = model
+        let mut published: Vec<(Option<SystemTime>, JobId, Vec<PathBuf>)> = model
             .queue
             .iter()
             .filter(|j| j.status == JobStatus::Published)
+            .map(|j| (j.post.as_ref().map(|p| p.published_at), j.id, job_files(j)))
             .collect();
-        published.sort_by_key(|j| (j.post.as_ref().map(|p| p.published_at), j.id.0));
+        // Published Jobs removed from the Queue: History knows them, and
+        // their files are named after the TikTok video ID.
+        let removed: Vec<&HistoryEntry> = {
+            let mut seen = HashSet::new();
+            model
+                .history
+                .iter()
+                .rev()
+                .filter(|e| model.queue.iter().all(|j| j.id != e.job) && seen.insert(e.job))
+                .collect()
+        };
+        if !removed.is_empty() {
+            let listed = self.files.files(&model.library.folder).unwrap_or_default();
+            for entry in removed {
+                let prefix = format!("{}.", entry.video_id);
+                let paths = listed
+                    .iter()
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(&prefix))
+                    })
+                    .cloned()
+                    .collect();
+                published.push((Some(entry.post.published_at), entry.job, paths));
+            }
+        }
+        published.sort_by_key(|(at, id, _)| (*at, id.0));
         let mut files = Vec::new();
+        let mut planned = HashSet::new();
         let mut freed = 0;
-        for job in published {
+        for (_, job, paths) in published {
             if usage - freed <= cap {
                 break;
             }
-            for path in job_files(job) {
-                if !deletable(&path, model) {
+            for path in paths {
+                if !deletable(&path, model) || !planned.insert(path.clone()) {
                     continue;
                 }
                 if let Some(size) = self.files.size(&path) {
                     freed += size;
-                    files.push(CleanupFile {
-                        job: job.id,
-                        path,
-                        size,
-                    });
+                    files.push(CleanupFile { job, path, size });
                 }
             }
         }
@@ -320,6 +350,7 @@ fn over_cap(library: &LibraryModel) -> Failure {
             human_size(library.cap)
         ),
         action: "Clean up the oldest published videos, or raise the cap in Settings".into(),
+        kind: FailureKind::Other,
         details: library.folder.display().to_string(),
     }
 }
@@ -333,6 +364,7 @@ fn usage_unreadable(library: &LibraryModel, error: LibraryError) -> Failure {
             library.folder.display()
         ),
         action: "Choose the Library folder again in Settings".into(),
+        kind: FailureKind::Other,
         details: error.details,
     }
 }
@@ -344,6 +376,7 @@ fn nothing_to_clean_up() -> Failure {
                 and those are never deleted."
             .into(),
         action: "Raise the size cap in Settings, or publish the waiting Jobs".into(),
+        kind: FailureKind::Other,
         details: String::new(),
     }
 }
@@ -355,6 +388,7 @@ fn cleanup_failed(details: String) -> Failure {
                 or the disk may be read-only."
             .into(),
         action: "Close other apps using them, then clean up again".into(),
+        kind: FailureKind::Other,
         details,
     }
 }
@@ -366,6 +400,7 @@ fn settings_not_loaded(error: StoreError) -> Failure {
                 and size cap are used."
             .into(),
         action: "Check the Library in Settings".into(),
+        kind: FailureKind::Other,
         details: error.details,
     }
 }
@@ -375,6 +410,7 @@ fn settings_not_saved(error: StoreError) -> Failure {
         title: "Couldn't save the Library settings".into(),
         cause: "vidpipe couldn't write its saved data. The disk may be full or unavailable.".into(),
         action: "Free up disk space, then try again".into(),
+        kind: FailureKind::Other,
         details: error.details,
     }
 }

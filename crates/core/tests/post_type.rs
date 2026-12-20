@@ -3,10 +3,11 @@
 //! pipeline core's public API against fakes.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use vidpipe_core::fakes::{
-    FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, PublisherStep, publish_through,
+    FakeClock, FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, PublisherStep,
+    publish_through,
 };
 use vidpipe_core::{
     Command, Event, FetchReport, FetchStep, FetchedVideo, InstalledTool, JobId, JobStatus, Notice,
@@ -22,6 +23,7 @@ struct World {
     store: InMemoryStore,
     secrets: InMemorySecrets,
     publisher: FakePublisher,
+    clock: FakeClock,
 }
 
 impl World {
@@ -32,6 +34,7 @@ impl World {
             store: InMemoryStore::default(),
             secrets: InMemorySecrets::default(),
             publisher,
+            clock: FakeClock::at(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
         }
     }
 
@@ -40,7 +43,8 @@ impl World {
     fn at_review(&self, video: FetchedVideo) -> Pipeline<InMemoryStore> {
         let mut pipeline = Pipeline::open(self.store.clone())
             .unwrap()
-            .with_facebook(self.publisher.clone(), self.secrets.clone());
+            .with_facebook(self.publisher.clone(), self.secrets.clone())
+            .with_clock(self.clock.clone());
         pipeline.execute(Command::SaveFacebookApp {
             app_id: "1234567890".into(),
             app_secret: "app-secret".into(),
@@ -333,4 +337,63 @@ fn other_reel_failures_do_not_fall_back() {
     assert!(publishes(&events).is_empty());
     assert_eq!(pipeline.read_model().queue[0].status, JobStatus::Failed);
     assert_eq!(plan(&pipeline).0, PostType::Reel);
+}
+
+/// Adds a link for TikTok video `id` and finishes its Fetch, so it reaches Review.
+fn add_fetched(pipeline: &mut Pipeline<InMemoryStore>, job: JobId, id: &str) {
+    pipeline.execute(Command::AddLinks {
+        text: format!("https://www.tiktok.com/@owner/video/{id}"),
+    });
+    let mut video = FakeFetcher::video(id, "Another cat #cats");
+    video.file = video_file(&format!("limit-{id}"), "mp4");
+    let events = pipeline.execute(Command::RecordFetch(FetchReport {
+        job,
+        step: FetchStep::Fetched(video),
+    }));
+    assert!(events.contains(&Event::ReadyForReview(job)), "{events:?}");
+}
+
+fn plan_of(pipeline: &Pipeline<InMemoryStore>, job: JobId) -> (PostType, String) {
+    let job = pipeline
+        .read_model()
+        .queue
+        .iter()
+        .find(|j| j.id == job)
+        .unwrap();
+    let plan = job.post_plan().unwrap();
+    (plan.post_type, plan.reason)
+}
+
+#[test]
+fn once_a_page_reaches_its_daily_reel_limit_later_jobs_to_it_are_page_videos_for_a_day() {
+    let world = World::new();
+    let mut pipeline = world.at_review(video(&video_file("limit-day", "mp4")));
+    let request = publishes(&pipeline.execute(Command::Publish(JOB)))
+        .pop()
+        .unwrap();
+    world.publisher.fail_next(
+        PublisherStep::FinishReel,
+        PublisherError::new(PublisherErrorKind::ReelLimitReached, "Graph API error 4"),
+    );
+    let events = publish_through(&mut pipeline, &mut world.publisher.clone(), request);
+    assert!(events.contains(&Event::Published(JOB)), "{events:?}");
+
+    add_fetched(&mut pipeline, JobId(2), "222");
+
+    let limited = (
+        PostType::PageVideo,
+        "Facebook refused it as a Reel: the Page has reached its limit of 30 Reels a day."
+            .to_owned(),
+    );
+    assert_eq!(plan_of(&pipeline, JobId(2)), limited);
+    let request = publishes(&pipeline.execute(Command::Publish(JobId(2))))
+        .pop()
+        .unwrap();
+    assert_eq!(request.post_type, PostType::PageVideo);
+    publish_through(&mut pipeline, &mut world.publisher.clone(), request);
+
+    world.clock.advance(Duration::from_secs(24 * 60 * 60 + 1));
+    add_fetched(&mut pipeline, JobId(3), "333");
+
+    assert_eq!(plan_of(&pipeline, JobId(3)).0, PostType::Reel);
 }

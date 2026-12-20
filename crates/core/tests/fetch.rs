@@ -6,8 +6,8 @@ use std::time::Duration;
 use vidpipe_core::fakes::{FakeFetcher, FakeTransform, InMemoryStore};
 use vidpipe_core::{
     Banner, Command, Event, FetchErrorKind, FetchProgress, FetchReport, FetchRequest, FetchStep,
-    InstalledTool, JobId, JobStatus, Language, Pipeline, Stage, Tool, ToolsReport, ToolsRun,
-    Transform, VideoRef, run_fetch, run_transform,
+    InstalledTool, JobId, JobStatus, Language, Notice, Pipeline, Stage, Tool, ToolsReport,
+    ToolsRun, Transform, VideoRef, run_fetch, run_transform,
 };
 
 const FIRST: &str = "https://www.tiktok.com/@owner/video/111";
@@ -274,6 +274,32 @@ fn a_short_link_job_is_known_by_its_video_id_after_fetch() {
     assert_eq!(
         pipeline.read_model().queue[0].video,
         VideoRef::VideoId("777".into())
+    );
+}
+
+#[test]
+fn a_short_link_that_resolves_to_a_video_already_in_the_queue_is_dropped_with_a_notice() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store);
+    let mut fetcher = FakeFetcher::default();
+    let full = "https://www.tiktok.com/@owner/video/777";
+    let short = "https://vm.tiktok.com/ZMabc/";
+    fetcher.succeed(full, FakeFetcher::video("777", "full"));
+    fetcher.succeed(short, FakeFetcher::video("777", "short"));
+    paste(&mut pipeline, &format!("{full} {short}"));
+
+    let ready = tools_ready(&mut pipeline);
+    let events = drive(&mut pipeline, &mut fetcher, &mut [], ready);
+
+    let notice = Notice::AlreadyInQueue { url: short.into() };
+    assert!(events.contains(&Event::Notice(notice)), "{events:?}");
+    let queue = &pipeline.read_model().queue;
+    assert_eq!(queue.len(), 1, "{queue:?}");
+    assert_eq!(queue[0].source_url, full);
+    assert_eq!(
+        store.saved_queue().len(),
+        1,
+        "removed from the saved Queue too"
     );
 }
 

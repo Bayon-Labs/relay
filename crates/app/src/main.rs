@@ -88,12 +88,8 @@ fn main() {
 /// Facebook through the Graph API and secrets in the Keychain.
 fn open_pipeline() -> Result<Pipeline<SqliteStore>, Failure> {
     let path = database_path();
-    let store = SqliteStore::open(&path).map_err(|error| Failure {
-        title: "Couldn't open vidpipe's saved data".into(),
-        cause: format!("The database at {} couldn't be opened.", path.display()),
-        action: "Quit and reopen vidpipe".into(),
-        details: error.details,
-    })?;
+    let store =
+        SqliteStore::open(&path).map_err(|error| Failure::store_not_opened(&path, error))?;
     Ok(Pipeline::open(store)?
         .with_facebook(GraphPublisher::new(), KeychainSecrets::new())
         .with_notifier(MacNotifier))

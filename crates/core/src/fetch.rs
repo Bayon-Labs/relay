@@ -85,6 +85,17 @@ impl FetchErrorKind {
         FetchErrorKind::UnsupportedLink,
         FetchErrorKind::Unknown,
     ];
+
+    /// A stable code, for saving.
+    pub fn code(self) -> &'static str {
+        match self {
+            FetchErrorKind::ToolBroken => "tool_broken",
+            FetchErrorKind::Unavailable => "unavailable",
+            FetchErrorKind::Offline => "offline",
+            FetchErrorKind::UnsupportedLink => "unsupported_link",
+            FetchErrorKind::Unknown => "unknown",
+        }
+    }
 }
 
 /// A Fetch failure: its category, and the raw error for "Show details". The

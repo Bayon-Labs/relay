@@ -9,10 +9,10 @@ use vidpipe_core::fakes::{
     FakeClock, FakeFetcher, FakePublisher, InMemorySecrets, InMemoryStore, publish_through,
 };
 use vidpipe_core::{
-    Clock, Command, Event, FetchReport, FetchStep, InstalledTool, JobId, JobStatus,
-    PUBLISH_RETRY_DELAY, PageId, Pipeline, PublishErrorKind, PublishPhase, PublishReport,
-    PublishRequest, PublishStep, PublisherError, PublisherErrorKind, Stage, Tool, ToolsReport,
-    Uploaded, run_publish,
+    BannerAction, Clock, Command, DisplayStatus, Event, FetchReport, FetchStep, InstalledTool,
+    JobId, JobStatus, PUBLISH_RETRY_DELAY, PageId, Pipeline, PublishErrorKind, PublishPhase,
+    PublishReport, PublishRequest, PublishStep, PublisherError, PublisherErrorKind, Stage, Tool,
+    ToolsReport, Uploaded, run_publish,
 };
 
 const LINK: &str = "https://www.tiktok.com/@owner/video/111";
@@ -210,6 +210,8 @@ fn revoked_access_asks_to_reconnect_and_publishes_by_itself_once_reconnected() {
         "{failure:?}"
     );
     assert!(failure.publish_kind().unwrap().needs_reconnect());
+    let banners = pipeline.read_model().banners();
+    assert_eq!(banners[0].action, BannerAction::ReconnectFacebook);
 
     let events = connect(&mut pipeline, 2);
 
@@ -272,6 +274,10 @@ fn an_offline_publish_waits_for_the_connection_then_carries_on() {
 
     assert!(events.contains(&Event::ConnectionLost), "{events:?}");
     assert_eq!(pipeline.read_model().queue[0].status, JobStatus::Waiting);
+    assert_eq!(
+        pipeline.read_model().queue[0].display_status(pipeline.now()),
+        DisplayStatus::WaitingForConnection
+    );
     assert!(publishes(&pipeline.execute(Command::RetryDue)).is_empty());
 
     let events = pipeline.execute(Command::ConnectionRestored);
@@ -481,4 +487,46 @@ fn publish_failures_are_recorded_for_stats_but_waiting_offline_is_not() {
         })
         .collect();
     assert_eq!(failed, [FailureCategory::VideoRejected]);
+}
+
+#[test]
+fn the_same_failure_category_on_two_pages_shares_one_banner() {
+    let world = World::new();
+    world.publisher.set_pages(vec![
+        FakePublisher::page("1", "Cats"),
+        FakePublisher::page("2", "Dogs"),
+    ]);
+    let mut pipeline = world.at_review("two-pages", REEL);
+    pipeline.execute(Command::AddLinks {
+        text: "https://www.tiktok.com/@owner/video/222".into(),
+    });
+    let mut video = FakeFetcher::video("222", "Sleepy dog #dogs");
+    video.file = video_file("two-pages-2");
+    video.duration = Duration::from_secs(REEL);
+    pipeline.execute(Command::RecordFetch(FetchReport {
+        job: JobId(2),
+        step: FetchStep::Fetched(video),
+    }));
+    pipeline.execute(Command::ChoosePage {
+        job: JobId(2),
+        page: PageId("2".into()),
+    });
+    for job in [JOB, JobId(2)] {
+        pipeline.execute(Command::Publish(job));
+        pipeline.execute(Command::RecordPublish(PublishReport {
+            job,
+            step: PublishStep::Failed(PublisherError::new(PublisherErrorKind::Other, "raw")),
+        }));
+    }
+
+    let queue = &pipeline.read_model().queue;
+    assert_ne!(
+        queue[0].failure.as_ref().unwrap().title,
+        queue[1].failure.as_ref().unwrap().title,
+        "each names its Page"
+    );
+    let banners = pipeline.read_model().banners();
+    assert_eq!(banners.len(), 1, "{banners:?}");
+    assert_eq!(banners[0].jobs, vec![JOB, JobId(2)]);
+    assert_eq!(banners[0].publish_kind, Some(PublishErrorKind::Unknown));
 }

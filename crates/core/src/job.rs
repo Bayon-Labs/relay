@@ -49,6 +49,23 @@ pub enum JobStatus {
     Cancelled,
 }
 
+/// How a Job's status reads to the Owner, as of a moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayStatus {
+    Waiting,
+    /// A rate-limited publish waits for its retry time.
+    WaitingToRetry,
+    /// It found the connection down and waits for it to come back.
+    WaitingForConnection,
+    Running,
+    ReadyForReview,
+    Failed,
+    /// Facebook holds its post until the scheduled time.
+    Scheduled,
+    Done,
+    Cancelled,
+}
+
 /// A video's language, as far as vidpipe can tell from its Description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
@@ -173,6 +190,40 @@ impl Job {
             reel_limit_reached: false,
             uploaded: None,
             retry_at: None,
+        }
+    }
+
+    /// Whether the Owner can still edit the Job and press Publish: at
+    /// Review, or after a failed publish. A Reel already uploaded may be
+    /// posted, so only Retry resumes it.
+    pub fn reviewable(&self) -> bool {
+        (self.stage == Stage::Review && self.status == JobStatus::ReadyForReview)
+            || (self.stage == Stage::Publish
+                && self.status == JobStatus::Failed
+                && self.uploaded.is_none())
+    }
+
+    /// Facebook holds the Job's post and hasn't published it yet at `now`.
+    pub fn is_scheduled(&self, now: SystemTime) -> bool {
+        self.post
+            .as_ref()
+            .is_some_and(|p| p.scheduled && p.published_at > now)
+    }
+
+    /// How the Job's status reads to the Owner at `now`.
+    pub fn display_status(&self, now: SystemTime) -> DisplayStatus {
+        match self.status {
+            JobStatus::Waiting if self.retry_at.is_some() => DisplayStatus::WaitingToRetry,
+            // Only a fetch or publish that found the connection down waits
+            // with its failure kept.
+            JobStatus::Waiting if self.failure.is_some() => DisplayStatus::WaitingForConnection,
+            JobStatus::Waiting => DisplayStatus::Waiting,
+            JobStatus::Running => DisplayStatus::Running,
+            JobStatus::ReadyForReview => DisplayStatus::ReadyForReview,
+            JobStatus::Failed => DisplayStatus::Failed,
+            JobStatus::Published if self.is_scheduled(now) => DisplayStatus::Scheduled,
+            JobStatus::Published => DisplayStatus::Done,
+            JobStatus::Cancelled => DisplayStatus::Cancelled,
         }
     }
 

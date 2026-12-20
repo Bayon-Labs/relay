@@ -23,10 +23,75 @@ const SHORT_DRAMA_HOSTS: &[&str] = &["pinedrama.com"];
 /// guess to be checked against real share links.
 const SHORT_DRAMA_SEGMENTS: &[&str] = &["series", "drama", "minis", "playlet"];
 
-/// Every recognised link in `text`, in order. Links may be separated by any
-/// whitespace; anything that isn't a TikTok link is skipped.
+/// Every recognised link in `text`, in order. Links may sit in any text:
+/// next to Chinese characters, inside brackets or before punctuation, with or
+/// without `https://`. Anything that isn't a TikTok link is skipped.
 pub(crate) fn find_links(text: &str) -> Vec<FoundLink> {
-    text.split_whitespace().filter_map(parse_link).collect()
+    candidates(text)
+        .iter()
+        .filter_map(|c| parse_link(c))
+        .collect()
+}
+
+/// A character that can be part of a link as people paste them. Brackets,
+/// quotes and anything outside ASCII (CJK text and punctuation) end one.
+fn is_link_char(c: char) -> bool {
+    c.is_ascii_graphic()
+        && !matches!(
+            c,
+            '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | '\\'
+        )
+}
+
+/// Domains a link without a scheme is recognised by.
+const BARE_DOMAINS: &[&str] = &["tiktok.com", "pinedrama.com"];
+
+/// Pieces of `text` that may be links, each starting with `http(s)://`.
+fn candidates(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for run in text
+        .split(|c: char| !is_link_char(c))
+        .filter(|r| !r.is_empty())
+    {
+        let lower = run.to_ascii_lowercase();
+        let starts: Vec<usize> = lower
+            .match_indices("http")
+            .map(|(i, _)| i)
+            .filter(|&i| lower[i..].starts_with("http://") || lower[i..].starts_with("https://"))
+            .collect();
+        if starts.is_empty() {
+            if let Some(bare) = bare_link(run) {
+                found.push(format!("https://{}", trim_end(bare)));
+            }
+            continue;
+        }
+        for (n, &start) in starts.iter().enumerate() {
+            let end = starts.get(n + 1).copied().unwrap_or(run.len());
+            found.push(trim_end(&run[start..end]).to_owned());
+        }
+    }
+    found
+}
+
+/// The link in `run` that starts with a host on one of [`BARE_DOMAINS`].
+fn bare_link(run: &str) -> Option<&str> {
+    let lower = run.to_ascii_lowercase();
+    let at = BARE_DOMAINS
+        .iter()
+        .filter_map(|d| {
+            let i = lower.find(d)?;
+            lower[i + d.len()..].starts_with('/').then_some(i)
+        })
+        .min()?;
+    let host_start = run[..at]
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .map_or(0, |i| i + 1);
+    Some(&run[host_start..])
+}
+
+/// Drops sentence punctuation stuck to the end of a link.
+fn trim_end(link: &str) -> &str {
+    link.trim_end_matches(['.', ':', ';', '!', '?'])
 }
 
 fn parse_link(token: &str) -> Option<FoundLink> {

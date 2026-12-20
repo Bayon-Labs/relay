@@ -723,13 +723,47 @@ fn endpoint_name(url: &str) -> String {
         .unwrap_or_else(|_| "Graph API".to_owned())
 }
 
+/// Scrubs `secrets` from `details`, and any `access_token` value by pattern
+/// (a JSON field or a query parameter), so tokens Facebook sent back, such as
+/// Page tokens, never reach "Show details" either.
 fn redact(details: &str, secrets: &[&str]) -> String {
-    secrets
+    let text = secrets
         .iter()
         .filter(|s| !s.is_empty())
         .fold(details.to_owned(), |text, secret| {
             text.replace(secret, "<redacted>")
-        })
+        });
+    redact_access_tokens(&text)
+}
+
+fn redact_access_tokens(text: &str) -> String {
+    const KEY: &str = "access_token";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        let (before, after) = rest.split_at(at + KEY.len());
+        out.push_str(before);
+        // `access_token=value` or `"access_token": "value"`.
+        let separator = after.trim_start_matches('"').trim_start();
+        let Some(value) = separator
+            .strip_prefix('=')
+            .or_else(|| separator.strip_prefix(':'))
+        else {
+            rest = after;
+            continue;
+        };
+        let value = value.trim_start().trim_start_matches('"');
+        let end = value
+            .find(|c: char| matches!(c, '"' | '&' | '\'' | ',' | '}' | '#') || c.is_whitespace())
+            .unwrap_or(value.len());
+        out.push_str(&after[..after.len() - value.len()]);
+        if end > 0 {
+            out.push_str("<redacted>");
+        }
+        rest = &value[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 32 random bytes, hex-encoded, for the login's `state`.

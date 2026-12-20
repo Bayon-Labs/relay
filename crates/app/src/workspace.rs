@@ -10,21 +10,22 @@ use gpui::{
 use gpui_component::input::{InputEvent, Paste, TextareaState};
 use gpui_component::notification::Notification;
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_component::{ActiveTheme as _, IconName, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
 use std::time::Duration;
 
 use gpui_component::button::{Button, ButtonVariants as _};
 use vidpipe_core::{
-    Banner, Command, Event, Failure, FetchErrorKind, Job, JobId, JobStatus, Pipeline,
-    PublishErrorKind, ReadModel,
+    Banner, BannerAction, Command, Event, Failure, Job, JobId, JobStatus, Pipeline, ReadModel,
 };
 use vidpipe_fetcher_ytdlp::connection::is_online;
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_store_sqlite::SqliteStore;
 
 use crate::job_view::{
-    JobWorker, render_job_details, render_job_progress, render_publish_controls, reviewable,
-    stage_and_status, video_label,
+    JobWorker, render_job_details, render_job_progress, render_publish_controls, stage_and_status,
+    video_label,
 };
 use crate::menus::{
     CancelJob, Minimize, MoveJobDown, MoveJobUp, NextForReview, PreviousForReview, RemoveJob,
@@ -100,6 +101,8 @@ pub struct Workspace {
     description: Option<(JobId, Entity<TextareaState>, Subscription)>,
     /// The date and time picker of the scheduled Job at Review.
     schedule: Option<SchedulePicker>,
+    /// Failures whose raw details the Owner opened with "Show details".
+    shown_details: std::collections::HashSet<u64>,
 }
 
 impl Workspace {
@@ -133,6 +136,7 @@ impl Workspace {
             general_settings,
             jobs,
             history,
+            shown_details: Default::default(),
             stats_period: vidpipe_core::StatsPeriod::default(),
             selected: None,
             description: None,
@@ -259,16 +263,15 @@ impl Workspace {
             match (self.section, model) {
                 (Section::Queue, Some(model)) if !model.queue.is_empty() => {
                     let shown = self.shown_job(model).map(|j| j.id);
+                    let now = self.now();
                     v_flex()
                         .id("queue")
                         .size_full()
                         .overflow_y_scroll()
                         .gap_1()
-                        .children(
-                            model.queue.iter().enumerate().map(|(index, job)| {
-                                render_job(job, index, shown == Some(job.id), cx)
-                            }),
-                        )
+                        .children(model.queue.iter().enumerate().map(|(index, job)| {
+                            render_job(job, index, shown == Some(job.id), now, cx)
+                        }))
                         .into_any_element()
                 }
                 (Section::History, Some(model)) => self.render_history(model, cx),
@@ -304,6 +307,13 @@ impl Workspace {
     }
 
     /// The Job in the Details panel: the selected one, or the first at Review.
+    /// The time now by the core's clock.
+    fn now(&self) -> std::time::SystemTime {
+        self.pipeline
+            .as_ref()
+            .map_or_else(|_| std::time::SystemTime::now(), |p| p.now())
+    }
+
     fn shown_job<'a>(&self, model: &'a ReadModel) -> Option<&'a Job> {
         self.selected
             .and_then(|id| model.queue.iter().find(|j| j.id == id))
@@ -325,7 +335,7 @@ impl Workspace {
             .queue
             .iter()
             .find(|j| j.status == JobStatus::Running)
-            .map(|job| render_job_progress(job, cx));
+            .map(|job| render_job_progress(job, pipeline.now(), cx));
         if tools.is_none() && job.is_none() {
             return placeholder("Nothing running.", cx);
         }
@@ -340,14 +350,17 @@ impl Workspace {
         let lines: Vec<AnyElement> = match &self.pipeline {
             Ok(pipeline) => {
                 let model = pipeline.read_model();
-                let alerts = model.alerts.iter().map(|f| failure_line(f, cx));
+                let alerts = model
+                    .alerts
+                    .iter()
+                    .map(|f| failure_line(f, &self.shown_details, cx));
                 let notices = model
                     .notices
                     .iter()
                     .map(|n| log_line(n.message(), cx).into_any_element());
                 alerts.chain(notices).collect()
             }
-            Err(failure) => vec![failure_line(failure, cx)],
+            Err(failure) => vec![failure_line(failure, &self.shown_details, cx)],
         };
         let log = if lines.is_empty() {
             placeholder("No messages yet.", cx)
@@ -378,7 +391,7 @@ impl Workspace {
             .as_ref()
             .ok()
             .and_then(|p| self.shown_job(p.read_model()))
-            .filter(|job| reviewable(job))
+            .filter(|job| job.reviewable())
             .and_then(|job| Some((job.id, job.info.as_ref()?.description.clone())));
         let Some((id, text)) = shown else {
             self.description = None;
@@ -420,11 +433,11 @@ impl Render for Workspace {
         let center = self.render_center(model, cx);
         let editor = self.description.as_ref().map(|(_, state, _)| state);
         let details = match model.and_then(|m| Some((m, self.shown_job(m)?))) {
-            Some((model, job)) => render_job_details(job, model, editor, cx),
+            Some((model, job)) => render_job_details(job, model, self.now(), editor, cx),
             None => placeholder("Select a Job.", cx),
         };
         let post_options = match model.and_then(|m| Some((m, self.shown_job(m)?))) {
-            Some((model, job)) if reviewable(job) => {
+            Some((model, job)) if job.reviewable() => {
                 let range = self
                     .pipeline
                     .as_ref()
@@ -562,45 +575,32 @@ fn retry_at(at: std::time::SystemTime, cx: &mut Context<Workspace>) {
 /// with its primary action.
 fn render_banner(banner: &Banner, cx: &Context<Workspace>) -> AnyElement {
     let id = banner.jobs[0].0;
-    let button = match (banner.kind, banner.publish_kind) {
-        (_, Some(PublishErrorKind::Offline | PublishErrorKind::RateLimited)) => None,
-        // Settings has the Connect Facebook button; once connected, the Jobs
-        // retry by themselves.
-        (_, Some(kind)) if kind.needs_reconnect() => Some(
-            Button::new(("banner-action", id))
-                .danger()
-                .label(if kind == PublishErrorKind::NotConnected {
-                    "Connect Facebook"
-                } else {
-                    "Reconnect Facebook"
-                })
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.section = Section::Settings;
-                    cx.notify();
-                })),
-        ),
-        (Some(FetchErrorKind::Offline), _) => None,
-        (Some(FetchErrorKind::ToolBroken), _) => Some(
-            Button::new(("banner-action", id))
-                .danger()
-                .label("Update tools & retry")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.send(Command::UpdateToolsAndRetry, cx)
-                })),
-        ),
-        _ => {
-            let jobs = banner.jobs.clone();
-            Some(
-                Button::new(("banner-action", id))
-                    .label("Retry")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+    let action = banner.action;
+    let button = action.label().map(|label| {
+        let jobs = banner.jobs.clone();
+        Button::new(("banner-action", id))
+            .label(label)
+            .when(action != BannerAction::Retry, |b| b.danger())
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| match action {
+                    BannerAction::None => {}
+                    // Settings has the Connect Facebook button; once connected,
+                    // the Jobs retry by themselves.
+                    BannerAction::ConnectFacebook | BannerAction::ReconnectFacebook => {
+                        this.section = Section::Settings;
+                        cx.notify();
+                    }
+                    BannerAction::UpdateToolsAndRetry => {
+                        this.send(Command::UpdateToolsAndRetry, cx)
+                    }
+                    BannerAction::Retry => {
                         for &job in &jobs {
                             this.send(Command::RetryJob(job), cx);
                         }
-                    })),
+                    }
+                }),
             )
-        }
-    };
+    });
     h_flex()
         .justify_between()
         .gap_3()
@@ -648,7 +648,13 @@ impl Render for DraggedJob {
     }
 }
 
-fn render_job(job: &Job, index: usize, shown: bool, cx: &Context<Workspace>) -> AnyElement {
+fn render_job(
+    job: &Job,
+    index: usize,
+    shown: bool,
+    now: std::time::SystemTime,
+    cx: &Context<Workspace>,
+) -> AnyElement {
     let id = job.id;
     let failed = job.status == JobStatus::Failed;
     let waiting = job.status == JobStatus::Waiting;
@@ -712,7 +718,7 @@ fn render_job(job: &Job, index: usize, shown: bool, cx: &Context<Workspace>) -> 
                 } else {
                     cx.theme().muted_foreground
                 })
-                .child(stage_and_status(job)),
+                .child(stage_and_status(job, now)),
         )
         .into_any_element()
 }
@@ -724,9 +730,18 @@ fn log_line(text: String, cx: &Context<Workspace>) -> gpui::Div {
         .child(text)
 }
 
-/// A failure in the log: title, cause and action, with the raw error under
-/// "Show details".
-fn failure_line(failure: &Failure, cx: &Context<Workspace>) -> AnyElement {
+/// A failure in the log: title, cause and action, with the raw error behind
+/// a "Show details" toggle. `shown` holds the failures whose details are open.
+fn failure_line(
+    failure: &Failure,
+    shown: &std::collections::HashSet<u64>,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    failure.hash(&mut hasher);
+    let key = hasher.finish();
+    let open = shown.contains(&key);
     v_flex()
         .child(
             log_line(failure.title.clone(), cx)
@@ -739,9 +754,24 @@ fn failure_line(failure: &Failure, cx: &Context<Workspace>) -> AnyElement {
         ))
         .when(!failure.details.is_empty(), |this| {
             this.child(
-                log_line(format!("Show details: {}", failure.details), cx)
-                    .text_color(cx.theme().muted_foreground),
+                h_flex().child(
+                    Button::new(("show-details", key))
+                        .xsmall()
+                        .ghost()
+                        .label(if open { "Hide details" } else { "Show details" })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if !this.shown_details.remove(&key) {
+                                this.shown_details.insert(key);
+                            }
+                            cx.notify();
+                        })),
+                ),
             )
+            .when(open, |this| {
+                this.child(
+                    log_line(failure.details.clone(), cx).text_color(cx.theme().muted_foreground),
+                )
+            })
         })
         .into_any_element()
 }

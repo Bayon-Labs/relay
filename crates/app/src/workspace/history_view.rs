@@ -97,7 +97,7 @@ impl HistoryView {
 impl Workspace {
     pub(super) fn render_history(&self, model: &ReadModel, cx: &mut Context<Self>) -> AnyElement {
         let view = &self.history;
-        let rows = model.find_history(&view.filter(cx));
+        let rows = model.find_history_at(&view.filter(cx), self.now());
         let list: AnyElement = if model.history.is_empty() {
             muted("Published videos appear here.", cx)
         } else if rows.is_empty() {

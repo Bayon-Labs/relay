@@ -24,7 +24,7 @@ const SHOWN: usize = 14;
 impl Workspace {
     pub(super) fn render_stats(&self, model: &ReadModel, cx: &mut Context<Self>) -> AnyElement {
         let period = self.stats_period;
-        let stats = model.stats(period, &jiff::tz::TimeZone::system());
+        let stats = model.stats(period, &jiff::tz::TimeZone::system(), self.now());
         let periods = StatsPeriod::ALL.into_iter().enumerate().map(|(index, p)| {
             Button::new(("stats-period", index))
                 .xsmall()

@@ -48,33 +48,12 @@ impl LoopbackError {
     /// The plain-language failure to show the Owner.
     pub fn failure(&self) -> Failure {
         match self {
-            LoopbackError::PortUnavailable { port, details } => Failure {
-                title: "Couldn't start the Facebook login".into(),
-                cause: format!(
-                    "vidpipe listens on port {port} for the browser to come back from Facebook, \
-                     and another app is using that port."
-                ),
-                action: "Quit the other app, or restart your Mac, then try again".into(),
-                details: details.clone(),
-            },
-            LoopbackError::TimedOut => Failure {
-                title: "Facebook login didn't finish".into(),
-                cause: "The browser didn't come back from Facebook in time.".into(),
-                action: "Click Connect Facebook to try again".into(),
-                details: "timed out waiting for the loopback redirect".into(),
-            },
-            LoopbackError::Cancelled => Failure {
-                title: "Facebook login didn't finish".into(),
-                cause: "The login was stopped before the browser came back.".into(),
-                action: "Click Connect Facebook to try again".into(),
-                details: "loopback redirect cancelled".into(),
-            },
-            LoopbackError::Io { details } => Failure {
-                title: "Facebook login didn't finish".into(),
-                cause: "vidpipe couldn't receive the browser's answer from Facebook.".into(),
-                action: "Click Connect Facebook to try again".into(),
-                details: details.clone(),
-            },
+            LoopbackError::PortUnavailable { port, details } => {
+                Failure::login_port_unavailable(*port, details.clone())
+            }
+            LoopbackError::TimedOut => Failure::login_timed_out(),
+            LoopbackError::Cancelled => Failure::login_cancelled(),
+            LoopbackError::Io { details } => Failure::login_redirect_failed(details.clone()),
         }
     }
 }

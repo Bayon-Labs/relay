@@ -2,7 +2,7 @@
 //! the Library folder and deletes the files a confirmed cleanup names.
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use vidpipe_core::{LibraryError, LibraryFiles};
 
@@ -36,6 +36,21 @@ impl LibraryFiles for DiskLibrary {
             }
             _ => Ok(()),
         }
+    }
+
+    fn files(&mut self, folder: &Path) -> Result<Vec<PathBuf>, LibraryError> {
+        let entries = match std::fs::read_dir(folder) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            other => other.map_err(|e| LibraryError::new(format!("{}: {e}", folder.display())))?,
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        Ok(files)
     }
 }
 

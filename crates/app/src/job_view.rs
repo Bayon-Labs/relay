@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use futures::StreamExt as _;
 use gpui::{
@@ -19,9 +20,9 @@ use gpui_component::{
     h_flex, v_flex,
 };
 use vidpipe_core::{
-    Command, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus, PageAvailability,
-    PostType, PublishRequest, Publisher, ReadModel, ScheduleWindow, Stage, Transform,
-    TransformRequest, VideoRef, run_fetch, run_publish, run_transform,
+    Command, DisplayStatus, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus,
+    PageAvailability, PostType, PublishRequest, Publisher, ReadModel, ScheduleWindow, Stage,
+    Transform, TransformRequest, VideoRef, run_fetch, run_publish, run_transform,
 };
 
 use vidpipe_fetcher_ytdlp::fetch::FetchStopper;
@@ -173,41 +174,36 @@ impl JobWorker {
     }
 }
 
-/// "Fetch · Downloading" and the like, for the Job's row.
-pub fn stage_and_status(job: &Job) -> String {
+/// "Fetch · Downloading" and the like, for the Job's row, as of `now`.
+pub fn stage_and_status(job: &Job, now: SystemTime) -> String {
     let stage = match job.stage {
         Stage::Fetch => "Fetch".to_owned(),
         Stage::Transform(index) => format!("Transform {}", index + 1),
         Stage::Review => "Review".to_owned(),
         Stage::Publish => "Publish".to_owned(),
     };
-    let status = match (job.stage, job.status) {
-        (_, JobStatus::Waiting) if job.retry_at.is_some() => "Waiting to retry".to_owned(),
-        (_, JobStatus::Waiting) if job.failure.is_some() => "Waiting for connection".to_owned(),
-        (_, JobStatus::Waiting) => "Waiting".to_owned(),
-        (Stage::Fetch, JobStatus::Running) => match job.download.and_then(|d| d.percent()) {
-            Some(percent) => format!("Downloading {percent}%"),
-            None => "Downloading".to_owned(),
+    let status = match job.display_status(now) {
+        DisplayStatus::Waiting => "Waiting".to_owned(),
+        DisplayStatus::WaitingToRetry => "Waiting to retry".to_owned(),
+        DisplayStatus::WaitingForConnection => "Waiting for connection".to_owned(),
+        DisplayStatus::Running => match job.stage {
+            Stage::Fetch => match job.download.and_then(|d| d.percent()) {
+                Some(percent) => format!("Downloading {percent}%"),
+                None => "Downloading".to_owned(),
+            },
+            Stage::Publish => match job.upload {
+                Some(upload) => format!("Uploading {}%", upload.percent()),
+                None => "Starting".to_owned(),
+            },
+            _ => "Running".to_owned(),
         },
-        (Stage::Publish, JobStatus::Running) => match job.upload {
-            Some(upload) => format!("Uploading {}%", upload.percent()),
-            None => "Starting".to_owned(),
-        },
-        (_, JobStatus::Running) => "Running".to_owned(),
-        (_, JobStatus::ReadyForReview) => "Ready for review".to_owned(),
-        (_, JobStatus::Failed) => "Failed".to_owned(),
-        (_, JobStatus::Published) if is_scheduled(job) => "Scheduled".to_owned(),
-        (_, JobStatus::Published) => "Done".to_owned(),
-        (_, JobStatus::Cancelled) => "Cancelled".to_owned(),
+        DisplayStatus::ReadyForReview => "Ready for review".to_owned(),
+        DisplayStatus::Failed => "Failed".to_owned(),
+        DisplayStatus::Scheduled => "Scheduled".to_owned(),
+        DisplayStatus::Done => "Done".to_owned(),
+        DisplayStatus::Cancelled => "Cancelled".to_owned(),
     };
     format!("{stage} · {status}")
-}
-
-/// Facebook holds the Job's post and hasn't published it yet.
-fn is_scheduled(job: &Job) -> bool {
-    job.post
-        .as_ref()
-        .is_some_and(|p| p.scheduled && p.published_at > std::time::SystemTime::now())
 }
 
 /// A short name for the Job's video.
@@ -219,7 +215,7 @@ pub fn video_label(job: &Job) -> SharedString {
 }
 
 /// The running Job's line in the bottom Progress panel.
-pub fn render_job_progress(job: &Job, cx: &Context<Workspace>) -> AnyElement {
+pub fn render_job_progress(job: &Job, now: SystemTime, cx: &Context<Workspace>) -> AnyElement {
     let download = job.download.unwrap_or_default();
     let percent = match job.stage {
         Stage::Publish => job.upload.map(|u| u.percent()),
@@ -228,7 +224,7 @@ pub fn render_job_progress(job: &Job, cx: &Context<Workspace>) -> AnyElement {
     let mut label = match job.stage {
         Stage::Fetch => format!("Downloading {}", video_label(job)),
         Stage::Publish => format!("Publishing {}", video_label(job)),
-        _ => format!("{} — {}", video_label(job), stage_and_status(job)),
+        _ => format!("{} — {}", video_label(job), stage_and_status(job, now)),
     };
     if let Some(percent) = percent {
         label.push_str(&format!(" · {percent}%"));
@@ -250,15 +246,6 @@ pub fn render_job_progress(job: &Job, cx: &Context<Workspace>) -> AnyElement {
                 .value(percent.unwrap_or(0) as f32),
         )
         .into_any_element()
-}
-
-/// Whether the Owner can still edit the Job and press Publish: at Review, or
-/// after a failed publish.
-pub fn reviewable(job: &Job) -> bool {
-    (job.stage == Stage::Review && job.status == JobStatus::ReadyForReview)
-        || (job.stage == Stage::Publish
-            && job.status == JobStatus::Failed
-            && job.uploaded.is_none())
 }
 
 /// Queue controls for one Job: move a waiting Job, cancel, retry a
@@ -307,6 +294,7 @@ fn render_job_actions(job: &Job, cx: &Context<Workspace>) -> AnyElement {
 pub fn render_job_details(
     job: &Job,
     model: &ReadModel,
+    now: SystemTime,
     description: Option<&Entity<TextareaState>>,
     cx: &Context<Workspace>,
 ) -> AnyElement {
@@ -320,7 +308,7 @@ pub fn render_job_details(
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(stage_and_status(job)),
+                .child(stage_and_status(job, now)),
         );
     if let Some(failure) = &job.failure {
         let id = job.id;
@@ -411,7 +399,7 @@ pub fn render_job_details(
         ("Language", info.language.name().to_owned()),
     ];
     let id = job.id;
-    let description_view = match description.filter(|_| reviewable(job)) {
+    let description_view = match description.filter(|_| job.reviewable()) {
         Some(state) => Textarea::new(state).into_any_element(),
         None => div()
             .text_sm()
@@ -432,15 +420,20 @@ pub fn render_job_details(
                     .p_2()
                     .rounded_md()
                     .bg(cx.theme().muted)
-                    .child(div().text_sm().font_semibold().child(if is_scheduled(job) {
-                        format!(
-                            "Scheduled on {page} as a {} for {}",
-                            post.post_type.name(),
-                            local_time(post.published_at)
-                        )
-                    } else {
-                        format!("Published to {page} as a {}", post.post_type.name())
-                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(if job.is_scheduled(now) {
+                                format!(
+                                    "Scheduled on {page} as a {} for {}",
+                                    post.post_type.name(),
+                                    local_time(post.published_at)
+                                )
+                            } else {
+                                format!("Published to {page} as a {}", post.post_type.name())
+                            }),
+                    )
                     .child(
                         div()
                             .text_xs()

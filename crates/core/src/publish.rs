@@ -72,7 +72,7 @@ pub enum Uploaded {
 }
 
 /// The ways a publish fails, each with its own plain-language Failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PublishErrorKind {
     /// No Facebook account is connected.
     NotConnected,
@@ -86,19 +86,37 @@ pub enum PublishErrorKind {
     RateLimited,
     /// Facebook couldn't be reached; the Job waits for the connection.
     Offline,
+    /// The Page reached Facebook's daily Reel limit; the Job posts as a
+    /// Page Video instead.
+    ReelDailyLimit,
     Unknown,
 }
 
 impl PublishErrorKind {
-    pub const ALL: [PublishErrorKind; 7] = [
+    pub const ALL: [PublishErrorKind; 8] = [
         PublishErrorKind::NotConnected,
         PublishErrorKind::AccessRevoked,
         PublishErrorKind::PermissionMissing,
         PublishErrorKind::VideoRejected,
         PublishErrorKind::RateLimited,
         PublishErrorKind::Offline,
+        PublishErrorKind::ReelDailyLimit,
         PublishErrorKind::Unknown,
     ];
+
+    /// A stable code, for saving.
+    pub fn code(self) -> &'static str {
+        match self {
+            PublishErrorKind::NotConnected => "not_connected",
+            PublishErrorKind::AccessRevoked => "access_revoked",
+            PublishErrorKind::PermissionMissing => "permission_missing",
+            PublishErrorKind::VideoRejected => "video_rejected",
+            PublishErrorKind::RateLimited => "rate_limited",
+            PublishErrorKind::Offline => "offline",
+            PublishErrorKind::ReelDailyLimit => "reel_daily_limit",
+            PublishErrorKind::Unknown => "unknown",
+        }
+    }
 
     /// Logging in again to Facebook fixes it.
     pub fn needs_reconnect(self) -> bool {
@@ -121,9 +139,8 @@ impl From<PublisherErrorKind> for PublishErrorKind {
             PublisherErrorKind::PermissionMissing => PublishErrorKind::PermissionMissing,
             PublisherErrorKind::RateLimited => PublishErrorKind::RateLimited,
             PublisherErrorKind::VideoRejected => PublishErrorKind::VideoRejected,
-            PublisherErrorKind::ReelLimitReached | PublisherErrorKind::Other => {
-                PublishErrorKind::Unknown
-            }
+            PublisherErrorKind::ReelLimitReached => PublishErrorKind::ReelDailyLimit,
+            PublisherErrorKind::Other => PublishErrorKind::Unknown,
         }
     }
 }

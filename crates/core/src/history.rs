@@ -79,11 +79,6 @@ impl HistoryFilter {
 }
 
 impl ReadModel {
-    /// History entries matching `filter`, newest first, as of now.
-    pub fn find_history(&self, filter: &HistoryFilter) -> Vec<HistoryRow<'_>> {
-        self.find_history_at(filter, SystemTime::now())
-    }
-
     /// History entries matching `filter`, newest first, as of `now`: a
     /// scheduled post is Scheduled until its time.
     pub fn find_history_at(&self, filter: &HistoryFilter, now: SystemTime) -> Vec<HistoryRow<'_>> {

@@ -83,6 +83,42 @@ fn short_links_are_accepted() {
 }
 
 #[test]
+fn links_without_a_scheme_or_wrapped_in_punctuation_or_cjk_text_are_found() {
+    let mut pipeline = Pipeline::open(InMemoryStore::default()).unwrap();
+
+    paste(
+        &mut pipeline,
+        "看https://www.tiktok.com/@u/video/111，好看！ (https://vm.tiktok.com/ZMabc/) \
+         vm.tiktok.com/ZMdef 还有www.tiktok.com/@u/video/222. 「https://www.tiktok.com/@u/video/333」",
+    );
+
+    let jobs: Vec<_> = pipeline
+        .read_model()
+        .queue
+        .iter()
+        .map(|j| (j.video.clone(), j.source_url.clone()))
+        .collect();
+    let id = |id: &str| VideoRef::VideoId(id.into());
+    let short = |code: &str| VideoRef::ShortLink(code.into());
+    assert_eq!(
+        jobs,
+        vec![
+            (id("111"), "https://www.tiktok.com/@u/video/111".to_owned()),
+            (
+                short("vm.tiktok.com/ZMabc"),
+                "https://vm.tiktok.com/ZMabc/".to_owned()
+            ),
+            (
+                short("vm.tiktok.com/ZMdef"),
+                "https://vm.tiktok.com/ZMdef".to_owned()
+            ),
+            (id("222"), "https://www.tiktok.com/@u/video/222".to_owned()),
+            (id("333"), "https://www.tiktok.com/@u/video/333".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn text_with_no_tiktok_link_is_rejected_with_a_short_message() {
     let mut pipeline = Pipeline::open(InMemoryStore::default()).unwrap();
 

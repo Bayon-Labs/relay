@@ -6,15 +6,19 @@ use crate::schedule::{Clock, ScheduleWindow, SystemClock};
 use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
 use crate::{
-    FacebookModel, Failure, HistoryEntry, Job, JobId, JobStatus, Language, Notice, Page, PageId,
-    PostType, PublishErrorKind, PublishPhase, PublishReport, PublishRequest, PublishStep,
-    Publisher, PublisherErrorKind, Secrets, Stage, Store, Uploaded, VideoInfo, VideoRef,
+    BannerAction, FacebookModel, Failure, FailureKind, HistoryEntry, Job, JobId, JobStatus,
+    Language, Notice, Page, PageId, PostType, PublishErrorKind, PublishPhase, PublishReport,
+    PublishRequest, PublishStep, Publisher, PublisherErrorKind, Secrets, Stage, Store, Uploaded,
+    VideoInfo, VideoRef,
 };
 use crate::{FailureCategory, StatsEvent, StatsEventKind};
 use crate::{NoNotifier, Notification, NotificationKind, Notifier, Settings};
 
 /// How long a rate-limited publish waits before it retries.
 pub const PUBLISH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How long a Page that reached its daily Reel limit is treated as still at it.
+pub const REEL_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// What the app asks the core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +201,9 @@ pub struct ReadModel {
     pub stats_events: Vec<StatsEvent>,
     /// The Owner's Channel and notification settings.
     pub settings: Settings,
+    /// When each Page last reached its daily Reel limit, within the last
+    /// [`REEL_LIMIT_WINDOW`]: Jobs to it post as Page Videos until then.
+    pub reel_limits: std::collections::HashMap<PageId, std::time::SystemTime>,
 }
 
 impl ReadModel {
@@ -243,16 +250,23 @@ impl ReadModel {
             let Some(failure) = &job.failure else {
                 continue;
             };
-            let same = |b: &&mut Banner| {
-                b.failure.title == failure.title
-                    && b.failure.cause == failure.cause
-                    && b.failure.action == failure.action
+            // A category is one banner whatever the Page; other failures
+            // share one only when they read the same.
+            let same = |b: &&mut Banner| match failure.kind {
+                FailureKind::Other => {
+                    b.failure.kind == FailureKind::Other
+                        && b.failure.title == failure.title
+                        && b.failure.cause == failure.cause
+                        && b.failure.action == failure.action
+                }
+                kind => b.failure.kind == kind,
             };
             match banners.iter_mut().find(same) {
                 Some(banner) => banner.jobs.push(job.id),
                 None => banners.push(Banner {
                     kind: failure.fetch_kind(),
                     publish_kind: failure.publish_kind(),
+                    action: failure.kind.banner_action(),
                     failure: failure.clone(),
                     jobs: vec![job.id],
                 }),
@@ -277,6 +291,8 @@ pub struct Banner {
     pub kind: Option<FetchErrorKind>,
     /// The publish failure category, when it's a publish failure.
     pub publish_kind: Option<PublishErrorKind>,
+    /// The button the banner offers.
+    pub action: BannerAction,
     /// The first Job's failure; the others differ only in their details.
     pub failure: Failure,
     /// The Jobs that failed this way, in Queue order.
@@ -367,6 +383,7 @@ impl<S: Store> Pipeline<S> {
                 library: LibraryModel::default(),
                 stats_events,
                 settings,
+                reel_limits: std::collections::HashMap::new(),
             },
             next_id,
             facebook: None,
@@ -512,10 +529,37 @@ impl<S: Store> Pipeline<S> {
         &self.model
     }
 
+    /// The time now by the Pipeline's clock: render scheduled posts and
+    /// History as of this.
+    pub fn now(&self) -> std::time::SystemTime {
+        self.clock.now()
+    }
+
     pub fn execute(&mut self, command: Command) -> Vec<Event> {
         let mut events = self.handle(command);
+        self.apply_reel_limits();
         events.extend(self.start_next());
         events
+    }
+
+    /// Jobs not yet on their way to Facebook post as Page Videos while their
+    /// Page is at its daily Reel limit, and as planned once the window passed.
+    fn apply_reel_limits(&mut self) {
+        let now = self.clock.now();
+        self.model
+            .reel_limits
+            .retain(|_, at| now.duration_since(*at).unwrap_or_default() < REEL_LIMIT_WINDOW);
+        let default_page = self.model.facebook.default_page.clone();
+        for job in &mut self.model.queue {
+            let on_its_way = job.status == JobStatus::Published
+                || job.uploaded.is_some()
+                || (job.stage == Stage::Publish && job.status == JobStatus::Running);
+            if on_its_way {
+                continue;
+            }
+            let page = job.page.as_ref().or(default_page.as_ref());
+            job.reel_limit_reached = page.is_some_and(|p| self.model.reel_limits.contains_key(p));
+        }
     }
 
     fn handle(&mut self, command: Command) -> Vec<Event> {
@@ -830,6 +874,11 @@ impl<S: Store> Pipeline<S> {
                 vec![Event::JobChanged(report.job)]
             }
             FetchStep::Fetched(video) => {
+                let short_link = matches!(self.model.queue[index].video, VideoRef::ShortLink(_));
+                let same = VideoRef::VideoId(video.video_id.clone());
+                if short_link && self.model.queue.iter().any(|j| j.video == same) {
+                    return self.drop_duplicate(index);
+                }
                 let job = &mut self.model.queue[index];
                 job.video = VideoRef::VideoId(video.video_id.clone());
                 job.info = Some(video_info(video));
@@ -1051,13 +1100,7 @@ impl<S: Store> Pipeline<S> {
     /// can still change it.
     fn reviewable(&self, id: JobId) -> Option<usize> {
         let index = self.job_index(id)?;
-        let job = &self.model.queue[index];
-        let at_review = job.stage == Stage::Review && job.status == JobStatus::ReadyForReview;
-        // A Reel already uploaded may be posted: only Retry resumes it.
-        let publish_failed = job.stage == Stage::Publish
-            && job.status == JobStatus::Failed
-            && job.uploaded.is_none();
-        (at_review || publish_failed).then_some(index)
+        self.model.queue[index].reviewable().then_some(index)
     }
 
     fn edit_description(&mut self, id: JobId, description: String) -> Vec<Event> {
@@ -1317,8 +1360,13 @@ impl<S: Store> Pipeline<S> {
     /// the daily Reel limit: tell the Owner, and publish it as a Page Video.
     fn fall_back_to_page_video(&mut self, index: usize) -> Vec<Event> {
         let page_name = self.page_name(index);
+        let now = self.clock.now();
         let job = &mut self.model.queue[index];
         job.reel_limit_reached = true;
+        if let Some(page) = job.page.clone() {
+            self.model.reel_limits.insert(page, now);
+        }
+        let job = &mut self.model.queue[index];
         job.upload = None;
         // Facebook refused the Reel, so it was never posted.
         job.uploaded = None;
@@ -1483,6 +1531,23 @@ impl<S: Store> Pipeline<S> {
     }
 
     /// Takes a Job out of the Queue, cancelling it first if it's running.
+    /// The short link of the Job at `index` led to a video already in the
+    /// Queue: say so, and keep only the one already there.
+    fn drop_duplicate(&mut self, index: usize) -> Vec<Event> {
+        let (id, url) = {
+            let job = &self.model.queue[index];
+            (job.id, job.source_url.clone())
+        };
+        let mut events = vec![self.notify(Notice::AlreadyInQueue { url })];
+        if let Err(error) = self.store.remove_job(id) {
+            events.push(self.alert(Failure::queue_order_not_saved(error)));
+        }
+        self.model.queue.remove(index);
+        self.started.remove(&id);
+        events.push(Event::JobRemoved(id));
+        events
+    }
+
     fn remove_job(&mut self, id: JobId) -> Vec<Event> {
         let Some(index) = self.job_index(id) else {
             return Vec::new();
