@@ -22,3 +22,4 @@ gpui_platform.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets.workspace = true
 dirs.workspace = true
+jiff = "1.1"

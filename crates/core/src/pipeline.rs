@@ -55,6 +55,9 @@ pub enum Command {
     ChoosePage { job: JobId, page: PageId },
     /// The Owner pressed Publish at Review. Nothing is published without it.
     Publish(JobId),
+    /// The Owner pressed Post anyway at Review: publish even though History
+    /// already has this video on this Page.
+    PublishAnyway(JobId),
     /// Progress from the publish the app is doing on a background task.
     RecordPublish(PublishReport),
     /// The Owner clicked a published Job's post link.
@@ -303,7 +306,8 @@ impl<S: Store> Pipeline<S> {
                 self.edit_description(job, description)
             }
             Command::ChoosePage { job, page } => self.choose_page(job, page),
-            Command::Publish(job) => self.publish(job),
+            Command::Publish(job) => self.publish(job, false),
+            Command::PublishAnyway(job) => self.publish(job, true),
             Command::RecordPublish(report) => self.record_publish(report),
             Command::OpenPost(job) => self
                 .job_index(job)
@@ -669,8 +673,9 @@ impl<S: Store> Pipeline<S> {
     }
 
     /// The Owner pressed Publish: the Job waits its turn to publish to its
-    /// Page, which must be one the Owner can publish to.
-    fn publish(&mut self, id: JobId) -> Vec<Event> {
+    /// Page, which must be one the Owner can publish to. A duplicate of a
+    /// History entry is held back unless `anyway`.
+    fn publish(&mut self, id: JobId, anyway: bool) -> Vec<Event> {
         let Some(index) = self.reviewable(id) else {
             return Vec::new();
         };
@@ -685,6 +690,10 @@ impl<S: Store> Pipeline<S> {
             Some(page) => publishable_page(page, &self.model).map(|_| ()),
         };
         if let Err(failure) = checked {
+            return vec![self.alert(failure)];
+        }
+        if !anyway && let Some(earlier) = self.model.duplicate_of(&self.model.queue[index]) {
+            let failure = Failure::already_published(earlier);
             return vec![self.alert(failure)];
         }
         let job = &mut self.model.queue[index];

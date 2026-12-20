@@ -9,6 +9,7 @@ mod facebook;
 mod failure;
 pub mod fakes;
 mod fetch;
+mod history;
 mod job;
 mod link;
 mod notice;
@@ -28,6 +29,7 @@ pub use fetch::{
     FetchError, FetchErrorKind, FetchProgress, FetchReport, FetchRequest, FetchStep, FetchedVideo,
     Fetcher, run_fetch,
 };
+pub use history::{HistoryFilter, HistoryRow, HistoryStatus};
 pub use job::{Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
 pub use notice::Notice;
 pub use pipeline::{Banner, Command, Event, Pipeline, ReadModel};

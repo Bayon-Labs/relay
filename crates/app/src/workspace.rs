@@ -29,8 +29,11 @@ use crate::menus::{Minimize, Zoom};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
 
 mod facebook_settings;
+mod history_view;
 
 use facebook_settings::FacebookSettings;
+use history_view::HistoryView;
+pub use history_view::local_time;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -75,6 +78,7 @@ pub struct Workspace {
     tools: ToolsWorker,
     facebook_settings: FacebookSettings,
     jobs: JobWorker,
+    history: HistoryView,
     /// The Job shown in the Details panel. Without one, the first Job at
     /// Review is shown.
     selected: Option<JobId>,
@@ -98,6 +102,7 @@ impl Workspace {
             .ok()
             .and_then(|p| p.read_model().facebook.app_id.clone());
         let facebook_settings = FacebookSettings::new(app_id.as_deref(), window, cx);
+        let history = HistoryView::new(window, cx);
         let mut this = Self {
             pipeline,
             section: Section::Queue,
@@ -105,6 +110,7 @@ impl Workspace {
             tools: ToolsWorker::new(tools),
             facebook_settings,
             jobs,
+            history,
             selected: None,
             description: None,
         };
@@ -190,6 +196,7 @@ impl Workspace {
                     )
                     .into_any_element()
             }
+            (Section::History, Some(model)) => self.render_history(model, cx),
             (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
             (Section::Settings, Some(model)) => v_flex()
                 .id("settings")
@@ -359,10 +366,25 @@ impl Render for Workspace {
                                 .h_full()
                                 .border_l_1()
                                 .border_color(cx.theme().border)
-                                .child(panel("Details", details, cx).flex_1())
+                                .child(
+                                    panel(
+                                        "Details",
+                                        // Scrolls, so the Description editor stays
+                                        // reachable when Post options grows.
+                                        div()
+                                            .id("details-scroll")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .child(details)
+                                            .into_any_element(),
+                                        cx,
+                                    )
+                                    .flex_1(),
+                                )
                                 .child(
                                     panel("Post options", post_options, cx)
-                                        .h(px(170.))
+                                        .h_auto()
+                                        .min_h(px(170.))
                                         .flex_none()
                                         .border_t_1()
                                         .border_color(cx.theme().border),

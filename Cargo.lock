@@ -6696,6 +6696,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "jiff 1.1.1",
  "vidpipe-core",
  "vidpipe-fetcher-ytdlp",
  "vidpipe-publisher-facebook",

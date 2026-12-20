@@ -16,8 +16,9 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, StyledExt as _, h_flex, v_flex,
 };
 use vidpipe_core::{
-    Command, FetchRequest, Fetcher, Job, JobStatus, PageAvailability, PublishRequest, Publisher,
-    ReadModel, Stage, Transform, TransformRequest, VideoRef, run_fetch, run_publish, run_transform,
+    Command, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus, PageAvailability,
+    PublishRequest, Publisher, ReadModel, Stage, Transform, TransformRequest, VideoRef, run_fetch,
+    run_publish, run_transform,
 };
 
 use crate::workspace::Workspace;
@@ -395,11 +396,12 @@ pub fn render_publish_controls(
                 }))
         });
     let no_pages = model.facebook.pages.is_empty();
+    let duplicate = model.duplicate_of(job);
     let publish = Button::new("publish")
         .primary()
         .icon(IconName::ArrowUp)
         .label("Publish as Reel")
-        .disabled(target.is_none() || busy)
+        .disabled(target.is_none() || busy || duplicate.is_some())
         .on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| this.send(Command::Publish(id), cx)),
         );
@@ -425,6 +427,39 @@ pub fn render_publish_controls(
             )
         })
         .child(h_flex().flex_wrap().gap_1().children(pages))
+        .children(duplicate.map(|earlier| render_duplicate_warning(id, earlier, busy, cx)))
+        .into_any_element()
+}
+
+/// The video is already on the chosen Page: say when, and offer Post anyway.
+fn render_duplicate_warning(
+    id: JobId,
+    earlier: &HistoryEntry,
+    busy: bool,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    v_flex()
+        .items_start()
+        .gap_1()
+        .mt_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(cx.theme().warning.opacity(0.15))
+        .child(div().text_xs().child(format!(
+            "Already published to {} on {}. Publishing again makes a second post.",
+            earlier.page_name,
+            crate::workspace::local_time(earlier.post.published_at)
+        )))
+        .child(
+            Button::new("post-anyway")
+                .warning()
+                .label("Post anyway")
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.send(Command::PublishAnyway(id), cx)
+                })),
+        )
         .into_any_element()
 }
 

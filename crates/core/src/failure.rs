@@ -1,7 +1,7 @@
 use crate::fetch::{FetchError, FetchErrorKind};
 use crate::tools::{FailedStep, Tool, ToolsError, ToolsErrorKind};
 use crate::transform::TransformError;
-use crate::{PublisherError, PublisherErrorKind, SecretsError, StoreError};
+use crate::{HistoryEntry, PublisherError, PublisherErrorKind, SecretsError, StoreError};
 
 /// A failure the Owner can see: a plain-language title, the likely cause and
 /// the primary action, with the raw error kept for "Show details".
@@ -296,6 +296,22 @@ impl Failure {
                 .into(),
             action: "Free up some disk space. The post link is still on the Job".into(),
             details: error.details,
+        }
+    }
+
+    /// Publishing would post a video its Page already has.
+    pub(crate) fn already_published(earlier: &HistoryEntry) -> Self {
+        let page = &earlier.page_name;
+        Self {
+            title: format!("Already published to {page}"),
+            cause: format!(
+                "This TikTok video is already on {page}. Publishing it again makes a second post."
+            ),
+            action: "Choose another Page, or press Post anyway to publish it again".into(),
+            details: format!(
+                "TikTok video {} was published to Page {} ({}) as {}",
+                earlier.video_id, earlier.page.0, page, earlier.post.link
+            ),
         }
     }
 
