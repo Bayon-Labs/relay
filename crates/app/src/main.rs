@@ -11,6 +11,8 @@ use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptio
 use gpui_component::{Root, Theme};
 use vidpipe_core::{Failure, Pipeline};
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
+use vidpipe_publisher_facebook::GraphPublisher;
+use vidpipe_secrets_keychain::KeychainSecrets;
 use vidpipe_store_sqlite::SqliteStore;
 
 use crate::workspace::Workspace;
@@ -51,7 +53,8 @@ fn main() {
         });
 }
 
-/// Opens the core on the saved Queue in the app's support directory.
+/// Opens the core on the saved Queue in the app's support directory, with
+/// Facebook through the Graph API and secrets in the Keychain.
 fn open_pipeline() -> Result<Pipeline<SqliteStore>, Failure> {
     let path = database_path();
     let store = SqliteStore::open(&path).map_err(|error| Failure {
@@ -60,7 +63,7 @@ fn open_pipeline() -> Result<Pipeline<SqliteStore>, Failure> {
         action: "Quit and reopen vidpipe".into(),
         details: error.details,
     })?;
-    Pipeline::open(store)
+    Ok(Pipeline::open(store)?.with_facebook(GraphPublisher::new(), KeychainSecrets::new()))
 }
 
 /// `~/Library/Application Support/vidpipe/vidpipe.sqlite3` on macOS.

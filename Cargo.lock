@@ -6698,6 +6698,8 @@ dependencies = [
  "gpui_platform",
  "vidpipe-core",
  "vidpipe-fetcher-ytdlp",
+ "vidpipe-publisher-facebook",
+ "vidpipe-secrets-keychain",
  "vidpipe-store-sqlite",
 ]
 
@@ -6722,6 +6724,28 @@ dependencies = [
  "ureq",
  "vidpipe-core",
  "zip",
+]
+
+[[package]]
+name = "vidpipe-publisher-facebook"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "ureq",
+ "url",
+ "vidpipe-core",
+]
+
+[[package]]
+name = "vidpipe-secrets-keychain"
+version = "0.1.0"
+dependencies = [
+ "security-framework",
+ "vidpipe-core",
 ]
 
 [[package]]

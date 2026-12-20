@@ -1,4 +1,4 @@
-use crate::Job;
+use crate::{FacebookRecord, Job};
 
 /// Persists the Queue. Implemented by the SQLite adapter, and by
 /// [`crate::fakes::InMemoryStore`] in tests.
@@ -7,6 +7,10 @@ pub trait Store: Send {
     fn load_queue(&mut self) -> Result<Vec<Job>, StoreError>;
     /// Appends Jobs to the end of the saved Queue, all or none.
     fn append_jobs(&mut self, jobs: &[Job]) -> Result<(), StoreError>;
+    /// The saved Facebook connection; empty if none was saved.
+    fn load_facebook(&mut self) -> Result<FacebookRecord, StoreError>;
+    /// Replaces the saved Facebook connection, all or none.
+    fn save_facebook(&mut self, record: &FacebookRecord) -> Result<(), StoreError>;
 }
 
 /// A Store failure, carrying the raw error for "Show details". The core turns

@@ -1,10 +1,13 @@
 //! In-memory fakes of the core's ports, for tests.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    Download, InstalledTool, Job, Store, StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager,
+    Download, FacebookAccount, FacebookApp, FacebookRecord, InstalledTool, Job, ListedPage,
+    LoginRequest, PageId, PageToken, Publisher, PublisherError, PublisherErrorKind, SecretKey,
+    Secrets, SecretsError, Store, StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager,
+    UserToken,
 };
 
 /// A [`Store`] that keeps the Queue in memory.
@@ -19,6 +22,7 @@ pub struct InMemoryStore {
 #[derive(Debug, Default)]
 struct State {
     queue: Vec<Job>,
+    facebook: FacebookRecord,
     read_error: Option<String>,
     write_error: Option<String>,
 }
@@ -51,6 +55,227 @@ impl Store for InMemoryStore {
         }
         state.queue.extend_from_slice(jobs);
         Ok(())
+    }
+
+    fn load_facebook(&mut self) -> Result<FacebookRecord, StoreError> {
+        let state = self.state.lock().unwrap();
+        if let Some(details) = &state.read_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        Ok(state.facebook.clone())
+    }
+
+    fn save_facebook(&mut self, record: &FacebookRecord) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        state.facebook = record.clone();
+        Ok(())
+    }
+}
+
+/// A [`Secrets`] port that keeps secrets in memory, like a Keychain.
+///
+/// Clones share the same data, so a test can check what was saved.
+#[derive(Debug, Default, Clone)]
+pub struct InMemorySecrets {
+    state: Arc<Mutex<SecretsState>>,
+}
+
+#[derive(Debug, Default)]
+struct SecretsState {
+    values: BTreeMap<SecretKey, String>,
+    error: Option<String>,
+}
+
+impl InMemorySecrets {
+    /// The value saved under `key`, if any.
+    pub fn value(&self, key: &SecretKey) -> Option<String> {
+        self.state.lock().unwrap().values.get(key).cloned()
+    }
+
+    /// Every key that has a saved value.
+    pub fn keys(&self) -> Vec<SecretKey> {
+        self.state.lock().unwrap().values.keys().cloned().collect()
+    }
+
+    /// Makes every later read, write and delete fail with this raw error.
+    pub fn fail_with(&self, details: &str) {
+        self.state.lock().unwrap().error = Some(details.to_owned());
+    }
+}
+
+impl Secrets for InMemorySecrets {
+    fn read(&mut self, key: &SecretKey) -> Result<Option<String>, SecretsError> {
+        let state = self.state.lock().unwrap();
+        if let Some(details) = &state.error {
+            return Err(SecretsError::new(details.clone()));
+        }
+        Ok(state.values.get(key).cloned())
+    }
+
+    fn write(&mut self, key: &SecretKey, value: &str) -> Result<(), SecretsError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.error {
+            return Err(SecretsError::new(details.clone()));
+        }
+        state.values.insert(key.clone(), value.to_owned());
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &SecretKey) -> Result<(), SecretsError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.error {
+            return Err(SecretsError::new(details.clone()));
+        }
+        state.values.remove(key);
+        Ok(())
+    }
+}
+
+/// A [`Publisher`] that plays Facebook from a script, behaving like the Graph
+/// API does: a code is only good with the redirect URI the login was started
+/// with, and Pages are only listed for a long-lived user token.
+///
+/// Clones share the same script, so a test can change the Pages between
+/// refreshes.
+#[derive(Debug, Default, Clone)]
+pub struct FakePublisher {
+    state: Arc<Mutex<PublisherState>>,
+}
+
+/// A step of connecting, for [`FakePublisher::fail_next`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublisherStep {
+    ExchangeCode,
+    ExchangeForLongLived,
+    Account,
+    Pages,
+}
+
+#[derive(Debug, Default)]
+struct PublisherState {
+    logins: u32,
+    redirect_uri: Option<String>,
+    account: Option<FacebookAccount>,
+    pages: Vec<ListedPage>,
+    failures: Vec<(PublisherStep, PublisherError)>,
+}
+
+impl FakePublisher {
+    /// The account that logs in.
+    pub fn set_account(&self, id: &str, name: &str) {
+        self.state.lock().unwrap().account = Some(FacebookAccount {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+
+    /// The Pages Facebook lists for the account from now on.
+    pub fn set_pages(&self, pages: Vec<ListedPage>) {
+        self.state.lock().unwrap().pages = pages;
+    }
+
+    /// Makes the next call of `step` fail with `error`.
+    pub fn fail_next(&self, step: PublisherStep, error: PublisherError) {
+        self.state.lock().unwrap().failures.push((step, error));
+    }
+
+    /// A Page the Owner can create content on, with token `page-token-<id>`.
+    pub fn page(id: &str, name: &str) -> ListedPage {
+        ListedPage {
+            id: PageId(id.to_owned()),
+            name: name.to_owned(),
+            tasks: [
+                "ANALYZE",
+                "ADVERTISE",
+                "MODERATE",
+                "CREATE_CONTENT",
+                "MANAGE",
+            ]
+            .map(String::from)
+            .to_vec(),
+            token: Some(PageToken(format!("page-token-{id}"))),
+        }
+    }
+}
+
+impl PublisherState {
+    fn take_failure(&mut self, step: PublisherStep) -> Result<(), PublisherError> {
+        match self.failures.iter().position(|(s, _)| *s == step) {
+            Some(index) => Err(self.failures.remove(index).1),
+            None => Ok(()),
+        }
+    }
+}
+
+fn invalid_token(details: &str) -> PublisherError {
+    PublisherError::new(PublisherErrorKind::InvalidToken, details)
+}
+
+impl Publisher for FakePublisher {
+    fn login_request(&mut self, app_id: &str, redirect_uri: &str) -> LoginRequest {
+        let mut state = self.state.lock().unwrap();
+        state.logins += 1;
+        state.redirect_uri = Some(redirect_uri.to_owned());
+        let login_state = format!("state-{}", state.logins);
+        LoginRequest {
+            url: format!(
+                "https://www.facebook.com/dialog/oauth?client_id={app_id}&redirect_uri={redirect_uri}&state={login_state}"
+            ),
+            state: login_state,
+        }
+    }
+
+    fn exchange_code(
+        &mut self,
+        _app: &FacebookApp,
+        redirect_uri: &str,
+        code: &str,
+    ) -> Result<UserToken, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        state.take_failure(PublisherStep::ExchangeCode)?;
+        if state.redirect_uri.as_deref() != Some(redirect_uri) {
+            return Err(invalid_token(
+                "Error validating verification code. Please make sure your redirect_uri is identical to the one you used in the OAuth dialog request",
+            ));
+        }
+        Ok(UserToken(format!("short-lived-{code}")))
+    }
+
+    fn exchange_for_long_lived(
+        &mut self,
+        _app: &FacebookApp,
+        short_lived: &UserToken,
+    ) -> Result<UserToken, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        state.take_failure(PublisherStep::ExchangeForLongLived)?;
+        match short_lived.0.strip_prefix("short-lived-") {
+            Some(rest) => Ok(UserToken(format!("long-lived-{rest}"))),
+            None => Err(invalid_token("Invalid OAuth access token.")),
+        }
+    }
+
+    fn account(&mut self, user_token: &UserToken) -> Result<FacebookAccount, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        state.take_failure(PublisherStep::Account)?;
+        if !user_token.0.starts_with("long-lived-") {
+            return Err(invalid_token("Invalid OAuth access token."));
+        }
+        Ok(state.account.clone().unwrap_or(FacebookAccount {
+            id: "10001".into(),
+            name: "Test Owner".into(),
+        }))
+    }
+
+    fn pages(&mut self, user_token: &UserToken) -> Result<Vec<ListedPage>, PublisherError> {
+        let mut state = self.state.lock().unwrap();
+        state.take_failure(PublisherStep::Pages)?;
+        if !user_token.0.starts_with("long-lived-") {
+            return Err(invalid_token("Invalid OAuth access token."));
+        }
+        Ok(state.pages.clone())
     }
 }
 

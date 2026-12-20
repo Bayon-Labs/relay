@@ -7,6 +7,10 @@ pub enum Notice {
     ShortDramaNotSupported { url: String },
     /// A pasted link is for a video already in the Queue; it wasn't added again.
     AlreadyInQueue { url: String },
+    /// The Owner cancelled the Facebook login.
+    FacebookLoginCancelled,
+    /// The Default Page can't be published to any more, so it was cleared.
+    DefaultPageUnavailable { page_name: String },
 }
 
 impl Notice {
@@ -16,6 +20,10 @@ impl Notice {
             Notice::NoTikTokLink => "No TikTok link found in the pasted text.".to_owned(),
             Notice::ShortDramaNotSupported { .. } => "Short Drama isn't supported yet".to_owned(),
             Notice::AlreadyInQueue { .. } => "This video is already in the Queue.".to_owned(),
+            Notice::FacebookLoginCancelled => "Facebook login was cancelled.".to_owned(),
+            Notice::DefaultPageUnavailable { page_name } => format!(
+                "{page_name} can't be published to any more, so it's no longer the Default Page."
+            ),
         }
     }
 }

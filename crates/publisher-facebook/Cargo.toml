@@ -1,0 +1,20 @@
+[package]
+name = "vidpipe-publisher-facebook"
+description = "Facebook Graph API adapter for the vidpipe core's Publisher port, and the loopback login redirect."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vidpipe-core.workspace = true
+url.workspace = true
+# The ring crypto provider, shared with GPUI and the fetcher, rather than aws-lc.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+
+[dev-dependencies]
+tiny_http = "0.12"

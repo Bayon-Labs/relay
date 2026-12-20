@@ -1,6 +1,9 @@
+use crate::facebook::Facebook;
 use crate::link::{FoundLink, find_links};
 use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
-use crate::{Failure, Job, JobId, JobStatus, Notice, Stage, Store};
+use crate::{
+    FacebookModel, Failure, Job, JobId, JobStatus, Notice, PageId, Publisher, Secrets, Stage, Store,
+};
 
 /// What the app asks the core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,12 +18,36 @@ pub enum Command {
     RetryTools,
     /// Progress from the tools run the app is doing on a background task.
     RecordTools(ToolsReport),
+    /// The Owner saved their Facebook developer app's App ID and App Secret.
+    SaveFacebookApp { app_id: String, app_secret: String },
+    /// Start the Facebook login. The app is listening on `redirect_uri`, a
+    /// loopback address, for the browser to come back.
+    ConnectFacebook { redirect_uri: String },
+    /// The browser came back to the loopback redirect at `redirect_url`.
+    FinishFacebookLogin { redirect_url: String },
+    /// The app stopped waiting for the browser.
+    CancelFacebookLogin,
+    /// List the connected account's Pages again.
+    RefreshPages,
+    /// Make `page` the Default Page.
+    SetDefaultPage { page: PageId },
+    /// Forget the Facebook account, its Pages and their tokens.
+    DisconnectFacebook,
 }
 
 /// What changed after a [`Command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     JobAdded(JobId),
+    /// The app should open `url` in the system browser.
+    OpenBrowser {
+        url: String,
+    },
+    /// Facebook is connected and its Pages are listed.
+    FacebookConnected,
+    PagesRefreshed,
+    DefaultPageSet(PageId),
+    FacebookDisconnected,
     Notice(Notice),
     Failed(Failure),
     /// The app should do this tools run with [`crate::run_tools`] on a
@@ -41,6 +68,8 @@ pub struct ReadModel {
     pub alerts: Vec<Failure>,
     /// The managed download tools (yt-dlp and ffmpeg).
     pub tools: ToolsStatus,
+    /// The Facebook connection and its Pages.
+    pub facebook: FacebookModel,
 }
 
 /// The pipeline core. Send it [`Command`]s with [`Pipeline::execute`], which
@@ -49,6 +78,7 @@ pub struct Pipeline<S: Store> {
     store: S,
     model: ReadModel,
     next_id: u64,
+    facebook: Option<Facebook>,
 }
 
 impl<S: Store> Pipeline<S> {
@@ -63,9 +93,27 @@ impl<S: Store> Pipeline<S> {
                 notices: Vec::new(),
                 alerts: Vec::new(),
                 tools: ToolsStatus::default(),
+                facebook: FacebookModel::default(),
             },
             next_id,
+            facebook: None,
         })
+    }
+
+    /// Gives the pipeline its Facebook ports, restoring the saved connection.
+    pub fn with_facebook(
+        mut self,
+        publisher: impl Publisher + 'static,
+        secrets: impl Secrets + 'static,
+    ) -> Self {
+        let facebook = Facebook::attach(
+            Box::new(publisher),
+            Box::new(secrets),
+            &mut self.store,
+            &mut self.model,
+        );
+        self.facebook = Some(facebook);
+        self
     }
 
     pub fn read_model(&self) -> &ReadModel {
@@ -82,6 +130,25 @@ impl<S: Store> Pipeline<S> {
                 None => Vec::new(),
             },
             Command::RecordTools(report) => self.record_tools(report),
+            Command::SaveFacebookApp { app_id, app_secret } => {
+                self.on_facebook(|fb, _, model| fb.save_app(&app_id, &app_secret, model))
+            }
+            Command::ConnectFacebook { redirect_uri } => {
+                self.on_facebook(|fb, _, model| fb.connect(&redirect_uri, model))
+            }
+            Command::FinishFacebookLogin { redirect_url } => {
+                self.on_facebook(|fb, store, model| fb.finish_login(&redirect_url, store, model))
+            }
+            Command::CancelFacebookLogin => self.on_facebook(|fb, _, model| fb.cancel_login(model)),
+            Command::RefreshPages => {
+                self.on_facebook(|fb, store, model| fb.refresh_pages(store, model))
+            }
+            Command::SetDefaultPage { page } => {
+                self.on_facebook(|fb, store, model| fb.set_default_page(page, store, model))
+            }
+            Command::DisconnectFacebook => {
+                self.on_facebook(|fb, store, model| fb.disconnect(store, model))
+            }
         }
     }
 
@@ -100,6 +167,21 @@ impl<S: Store> Pipeline<S> {
             }
             None => vec![Event::ToolsChanged],
         }
+    }
+
+    /// Runs a Facebook command, turning its failure into an alert.
+    fn on_facebook(
+        &mut self,
+        run: impl FnOnce(&mut Facebook, &mut dyn Store, &mut ReadModel) -> Result<Vec<Event>, Failure>,
+    ) -> Vec<Event> {
+        let result = match &mut self.facebook {
+            Some(facebook) => run(facebook, &mut self.store, &mut self.model),
+            None => Err(Failure::facebook_unavailable()),
+        };
+        result.unwrap_or_else(|failure| {
+            self.model.alerts.push(failure.clone());
+            vec![Event::Failed(failure)]
+        })
     }
 
     fn add_links(&mut self, text: &str) -> Vec<Event> {

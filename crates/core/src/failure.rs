@@ -1,5 +1,5 @@
-use crate::StoreError;
 use crate::tools::{FailedStep, Tool, ToolsError, ToolsErrorKind};
+use crate::{PublisherError, PublisherErrorKind, SecretsError, StoreError};
 
 /// A failure the Owner can see: a plain-language title, the likely cause and
 /// the primary action, with the raw error kept for "Show details".
@@ -76,6 +76,184 @@ impl Failure {
             title,
             cause,
             action: action.to_owned(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn facebook_unavailable() -> Self {
+        Self {
+            title: "Facebook isn't available".into(),
+            cause: "vidpipe started without its Facebook connection.".into(),
+            action: "Quit and reopen vidpipe".into(),
+            details: "Pipeline opened without Facebook ports".into(),
+        }
+    }
+
+    pub(crate) fn app_id_invalid() -> Self {
+        Self {
+            title: "That App ID doesn't look right".into(),
+            cause: "A Facebook App ID is a number, such as 1234567890123456.".into(),
+            action: "Copy the App ID from your app's Settings > Basic page on \
+                     developers.facebook.com"
+                .into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn app_secret_missing() -> Self {
+        Self {
+            title: "The App Secret is missing".into(),
+            cause: "vidpipe needs your app's App Secret to finish the Facebook login.".into(),
+            action: "Copy the App Secret from your app's Settings > Basic page on \
+                     developers.facebook.com"
+                .into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn app_not_set_up() -> Self {
+        Self {
+            title: "Add your Facebook app before connecting".into(),
+            cause: "vidpipe logs in through your own Facebook developer app, \
+                    and its App ID and App Secret aren't saved yet."
+                .into(),
+            action: "Follow the setup steps in Settings > Facebook, then save the App ID \
+                     and App Secret"
+                .into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn keychain_not_saved(error: SecretsError) -> Self {
+        Self {
+            title: "Couldn't save to the Keychain".into(),
+            cause: "macOS didn't let vidpipe save to your Keychain. \
+                    The Keychain may be locked, or access was denied."
+                .into(),
+            action: "Unlock your Keychain, allow vidpipe access, then try again".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn keychain_not_read(error: SecretsError) -> Self {
+        Self {
+            title: "Couldn't read from the Keychain".into(),
+            cause: "macOS didn't let vidpipe read its saved Facebook details. \
+                    The Keychain may be locked, or access was denied."
+                .into(),
+            action: "Unlock your Keychain, allow vidpipe access, then try again".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn login_not_finished(cause: &str, details: String) -> Self {
+        Self {
+            title: "Facebook login didn't finish".into(),
+            cause: cause.into(),
+            action: "Click Connect Facebook to try again".into(),
+            details,
+        }
+    }
+
+    pub(crate) fn facebook_not_loaded(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't load the Facebook connection".into(),
+            cause: "vidpipe's saved data couldn't be read, so your Pages aren't shown.".into(),
+            action: "Quit and reopen vidpipe".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn facebook_not_saved(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't save the Facebook connection".into(),
+            cause: "vidpipe couldn't write its saved data. The disk may be full or unavailable."
+                .into(),
+            action: "Free up disk space, then try again".into(),
+            details: error.details,
+        }
+    }
+
+    /// A Facebook failure, in plain language by kind.
+    pub(crate) fn from_publisher(error: PublisherError) -> Self {
+        let (title, cause, action) = match error.kind {
+            PublisherErrorKind::Network => (
+                "Couldn't reach Facebook",
+                "Your Mac may be offline, or Facebook may be having problems.",
+                "Check your internet connection, then try again",
+            ),
+            PublisherErrorKind::InvalidApp => (
+                "Facebook didn't accept your app",
+                "The App ID or App Secret saved in Settings doesn't match your developer app.",
+                "Copy both again from your app's Settings > Basic page, save them, \
+                 then connect again",
+            ),
+            PublisherErrorKind::InvalidToken => (
+                "Your Facebook connection has expired",
+                "Facebook no longer accepts vidpipe's login. It lasts about 60 days, and ends \
+                 sooner if you change your Facebook password or remove the app.",
+                "Click Connect Facebook to log in again",
+            ),
+            PublisherErrorKind::PermissionMissing => (
+                "vidpipe is missing a Facebook permission",
+                "A permission vidpipe needs (pages_show_list, pages_read_engagement or \
+                 pages_manage_posts) was turned off during login.",
+                "Click Connect Facebook and allow every permission vidpipe asks for",
+            ),
+            PublisherErrorKind::RateLimited => (
+                "Facebook asked vidpipe to slow down",
+                "Too many requests were made to Facebook in a short time.",
+                "Wait a few minutes, then try again",
+            ),
+            PublisherErrorKind::Other => (
+                "Facebook reported a problem",
+                "Facebook refused the request.",
+                "Try again. If it keeps happening, check Show details",
+            ),
+        };
+        Self {
+            title: title.into(),
+            cause: cause.into(),
+            action: action.into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn facebook_not_connected() -> Self {
+        Self {
+            title: "Facebook isn't connected".into(),
+            cause: "vidpipe needs to be connected to your Facebook account to list your Pages."
+                .into(),
+            action: "Click Connect Facebook".into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn page_not_listed() -> Self {
+        Self {
+            title: "That Page isn't listed".into(),
+            cause: "The Page isn't one of the Pages Facebook lists for your account.".into(),
+            action: "Click Refresh Pages, then choose again".into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn page_unavailable(page_name: &str, reason: &str) -> Self {
+        Self {
+            title: format!("Can't publish to {page_name}"),
+            cause: reason.into(),
+            action: "Choose another Page".into(),
+            details: String::new(),
+        }
+    }
+
+    pub(crate) fn keychain_not_deleted(error: SecretsError) -> Self {
+        Self {
+            title: "Couldn't remove the Facebook login from the Keychain".into(),
+            cause: "macOS didn't let vidpipe change your Keychain, so you're still connected. \
+                    The Keychain may be locked, or access was denied."
+                .into(),
+            action: "Unlock your Keychain, allow vidpipe access, then disconnect again".into(),
             details: error.details,
         }
     }

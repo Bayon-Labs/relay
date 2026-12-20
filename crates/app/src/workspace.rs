@@ -4,8 +4,8 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::Paste;
 use gpui_component::notification::Notification;
@@ -17,6 +17,10 @@ use vidpipe_store_sqlite::SqliteStore;
 
 use crate::menus::{Minimize, Zoom};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
+
+mod facebook_settings;
+
+use facebook_settings::FacebookSettings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -59,6 +63,7 @@ pub struct Workspace {
     section: Section,
     focus_handle: FocusHandle,
     tools: ToolsWorker,
+    facebook_settings: FacebookSettings,
 }
 
 impl Workspace {
@@ -71,11 +76,17 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         // Keep focus inside the window so ⌘V reaches this view.
         window.focus(&focus_handle, cx);
+        let app_id = pipeline
+            .as_ref()
+            .ok()
+            .and_then(|p| p.read_model().facebook.app_id.clone());
+        let facebook_settings = FacebookSettings::new(app_id.as_deref(), window, cx);
         let mut this = Self {
             pipeline,
             section: Section::Queue,
             focus_handle,
             tools: ToolsWorker::new(tools),
+            facebook_settings,
         };
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
@@ -105,7 +116,6 @@ impl Workspace {
         };
         for event in pipeline.execute(Command::AddLinks { text }) {
             match event {
-                Event::JobAdded(_) => {}
                 Event::Notice(notice) => {
                     window.push_notification(Notification::warning(notice.message()), cx)
                 }
@@ -113,7 +123,8 @@ impl Workspace {
                     Notification::error(failure.cause.clone()).title(failure.title.clone()),
                     cx,
                 ),
-                Event::ToolsRunRequested(_) | Event::ToolsChanged => {}
+                // Tools and Facebook events only follow their own commands.
+                _ => {}
             }
         }
         cx.notify();
@@ -135,14 +146,21 @@ impl Workspace {
             .child(SidebarMenu::new().children(items))
     }
 
-    fn render_center(&self, model: Option<&ReadModel>, cx: &Context<Self>) -> AnyElement {
+    fn render_center(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
         let body = match (self.section, model) {
             (Section::Queue, Some(model)) if !model.queue.is_empty() => v_flex()
                 .gap_1()
                 .children(model.queue.iter().map(|job| render_job(job, cx)))
                 .into_any_element(),
             (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
-            (Section::Settings, Some(model)) => render_tools_settings(&model.tools, cx),
+            (Section::Settings, Some(model)) => v_flex()
+                .id("settings")
+                .size_full()
+                .overflow_y_scroll()
+                .gap_6()
+                .child(self.render_facebook_settings(&model.facebook, cx))
+                .child(render_tools_settings(&model.tools, cx))
+                .into_any_element(),
             (_, Some(_)) => placeholder("Nothing here yet.", cx),
             (_, None) => placeholder("vidpipe couldn't start. See the log below.", cx),
         };

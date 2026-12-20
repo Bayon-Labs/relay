@@ -25,6 +25,10 @@ crates/
                  Talks to the world only through port traits (`Store`, ...);
                  in-memory fakes live in `vidpipe_core::fakes`.
   store-sqlite/  vidpipe-store-sqlite: SQLite adapter for the `Store` port.
+  publisher-facebook/  vidpipe-publisher-facebook: Graph API adapter for the `Publisher`
+                 port, plus the loopback redirect the Facebook login returns to.
+  secrets-keychain/  vidpipe-secrets-keychain: macOS Keychain adapter for the `Secrets`
+                 port (every call fails off macOS).
   app/           vidpipe-app: thin GPUI app (binary `vidpipe`). Renders the read model,
                  sends commands. No domain logic.
 ```
@@ -41,5 +45,7 @@ Later adapters go in sibling crates named after their port: `crates/fetcher-ytdl
 - Run the app (macOS): `cargo run -p vidpipe-app`
 
 Tests drive the core's public API against fakes; adapters get contract tests
-(`crates/store-sqlite/tests/`). GPUI views aren't unit-tested.
+(`crates/store-sqlite/tests/`, `crates/publisher-facebook/tests/` against a local
+fake Graph API). The real-Keychain test is ignored by default; on a Mac run
+`cargo test -p vidpipe-secrets-keychain -- --ignored`. GPUI views aren't unit-tested.
 On Linux, building the app crate needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`.
