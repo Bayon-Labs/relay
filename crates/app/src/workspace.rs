@@ -4,17 +4,20 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::Paste;
 use gpui_component::notification::Notification;
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_component::{ActiveTheme as _, IconName, StyledExt as _, WindowExt as _, h_flex, v_flex};
-use vidpipe_core::{Command, Event, Failure, Job, JobStatus, Pipeline, ReadModel, Stage, VideoRef};
+use vidpipe_core::{Command, Event, Failure, Job, JobId, JobStatus, Pipeline, ReadModel};
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_store_sqlite::SqliteStore;
 
+use crate::job_view::{
+    JobWorker, render_job_details, render_job_progress, stage_and_status, video_label,
+};
 use crate::menus::{Minimize, Zoom};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
 
@@ -64,12 +67,17 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     tools: ToolsWorker,
     facebook_settings: FacebookSettings,
+    jobs: JobWorker,
+    /// The Job shown in the Details panel. Without one, the first Job at
+    /// Review is shown.
+    selected: Option<JobId>,
 }
 
 impl Workspace {
     pub fn new(
         pipeline: Result<Pipeline<SqliteStore>, Failure>,
         tools: ManagedTools,
+        jobs: JobWorker,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -87,24 +95,34 @@ impl Workspace {
             focus_handle,
             tools: ToolsWorker::new(tools),
             facebook_settings,
+            jobs,
+            selected: None,
         };
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
         this
     }
 
-    /// Sends a command that needs no window, and starts any tools run it asks
-    /// for. Failures land in the log through the read model's alerts.
+    /// Sends a command that needs no window, and starts any background work
+    /// it asks for. Failures land in the log through the read model's alerts.
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         let Ok(pipeline) = &mut self.pipeline else {
             return;
         };
         for event in pipeline.execute(command) {
-            if let Event::ToolsRunRequested(run) = event {
-                self.tools.clone().start(run, cx);
-            }
+            self.start_work(event, cx);
         }
         cx.notify();
+    }
+
+    /// Starts the background work an Event asks for, if any.
+    fn start_work(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::ToolsRunRequested(run) => self.tools.clone().start(run, cx),
+            Event::FetchRequested(request) => self.jobs.fetch(request, cx),
+            Event::TransformRequested(request) => self.jobs.transform(request, cx),
+            _ => {}
+        }
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -123,8 +141,7 @@ impl Workspace {
                     Notification::error(failure.cause.clone()).title(failure.title.clone()),
                     cx,
                 ),
-                // Tools and Facebook events only follow their own commands.
-                _ => {}
+                other => self.start_work(other, cx),
             }
         }
         cx.notify();
@@ -148,10 +165,18 @@ impl Workspace {
 
     fn render_center(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
         let body = match (self.section, model) {
-            (Section::Queue, Some(model)) if !model.queue.is_empty() => v_flex()
-                .gap_1()
-                .children(model.queue.iter().map(|job| render_job(job, cx)))
-                .into_any_element(),
+            (Section::Queue, Some(model)) if !model.queue.is_empty() => {
+                let shown = self.shown_job(model).map(|j| j.id);
+                v_flex()
+                    .gap_1()
+                    .children(
+                        model
+                            .queue
+                            .iter()
+                            .map(|job| render_job(job, shown == Some(job.id), cx)),
+                    )
+                    .into_any_element()
+            }
             (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
             (Section::Settings, Some(model)) => v_flex()
                 .id("settings")
@@ -167,6 +192,39 @@ impl Workspace {
         panel(self.section.label(), body, cx)
             .flex_1()
             .min_w_0()
+            .into_any_element()
+    }
+
+    /// The Job in the Details panel: the selected one, or the first at Review.
+    fn shown_job<'a>(&self, model: &'a ReadModel) -> Option<&'a Job> {
+        self.selected
+            .and_then(|id| model.queue.iter().find(|j| j.id == id))
+            .or_else(|| {
+                model
+                    .queue
+                    .iter()
+                    .find(|j| j.status == JobStatus::ReadyForReview)
+            })
+    }
+
+    fn render_progress(&self, cx: &Context<Self>) -> AnyElement {
+        let Ok(pipeline) = &self.pipeline else {
+            return placeholder("Nothing running.", cx);
+        };
+        let model = pipeline.read_model();
+        let tools = render_tools_progress(&model.tools, cx);
+        let job = model
+            .queue
+            .iter()
+            .find(|j| j.status == JobStatus::Running)
+            .map(|job| render_job_progress(job, cx));
+        if tools.is_none() && job.is_none() {
+            return placeholder("Nothing running.", cx);
+        }
+        v_flex()
+            .gap_2()
+            .children(tools)
+            .children(job)
             .into_any_element()
     }
 
@@ -194,18 +252,10 @@ impl Workspace {
             .border_color(cx.theme().border)
             .child(panel("Log", log, cx).flex_1().min_w_0())
             .child(
-                panel(
-                    "Progress",
-                    self.pipeline
-                        .as_ref()
-                        .ok()
-                        .and_then(|p| render_tools_progress(&p.read_model().tools, cx))
-                        .unwrap_or_else(|| placeholder("Nothing running.", cx)),
-                    cx,
-                )
-                .w(px(320.))
-                .border_l_1()
-                .border_color(cx.theme().border),
+                panel("Progress", self.render_progress(cx), cx)
+                    .w(px(320.))
+                    .border_l_1()
+                    .border_color(cx.theme().border),
             )
             .into_any_element()
     }
@@ -215,6 +265,10 @@ impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.pipeline.as_ref().ok().map(|p| p.read_model());
         let center = self.render_center(model, cx);
+        let details = match model.and_then(|m| self.shown_job(m)) {
+            Some(job) => render_job_details(job, cx),
+            None => placeholder("Select a Job.", cx),
+        };
         let bottom = self.render_bottom(cx);
         h_flex()
             .id("workspace")
@@ -236,16 +290,15 @@ impl Render for Workspace {
                                 .h_full()
                                 .border_l_1()
                                 .border_color(cx.theme().border)
-                                .child(
-                                    panel("Details", placeholder("Select a Job.", cx), cx).flex_1(),
-                                )
+                                .child(panel("Details", details, cx).flex_1())
                                 .child(
                                     panel(
                                         "Post options",
                                         placeholder("Page and schedule appear at Review.", cx),
                                         cx,
                                     )
-                                    .flex_1()
+                                    .h(px(140.))
+                                    .flex_none()
                                     .border_t_1()
                                     .border_color(cx.theme().border),
                                 ),
@@ -271,7 +324,7 @@ fn panel(title: &'static str, body: AnyElement, cx: &Context<Workspace>) -> gpui
                 .border_color(cx.theme().border)
                 .child(title),
         )
-        .child(div().flex_1().min_h_0().p_3().child(body))
+        .child(div().flex_1().min_h_0().p_3().overflow_hidden().child(body))
 }
 
 fn placeholder(text: &'static str, cx: &Context<Workspace>) -> AnyElement {
@@ -282,36 +335,44 @@ fn placeholder(text: &'static str, cx: &Context<Workspace>) -> AnyElement {
         .into_any_element()
 }
 
-fn render_job(job: &Job, cx: &Context<Workspace>) -> AnyElement {
-    let video: SharedString = match &job.video {
-        VideoRef::VideoId(id) => format!("Video {id}").into(),
-        VideoRef::ShortLink(code) => format!("Short link {code}").into(),
-    };
-    let stage = match job.stage {
-        Stage::Fetch => "Fetch",
-    };
-    let status = match job.status {
-        JobStatus::Waiting => "Waiting",
-    };
+fn render_job(job: &Job, shown: bool, cx: &Context<Workspace>) -> AnyElement {
+    let id = job.id;
     h_flex()
+        .id(("job", job.id.0))
         .justify_between()
         .px_2()
         .py_1()
         .rounded_md()
-        .bg(cx.theme().muted)
+        .bg(if shown {
+            cx.theme().accent
+        } else {
+            cx.theme().muted
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.selected = Some(id);
+            cx.notify();
+        }))
         .child(
-            v_flex().child(div().text_sm().child(video)).child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(job.source_url.clone()),
-            ),
+            v_flex()
+                .min_w_0()
+                .child(div().text_sm().child(video_label(job)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(job.source_url.clone()),
+                ),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("{stage} · {status}")),
+                .text_color(if job.status == JobStatus::Failed {
+                    cx.theme().danger
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .child(stage_and_status(job)),
         )
         .into_any_element()
 }

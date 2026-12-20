@@ -1,4 +1,6 @@
+use crate::fetch::FetchError;
 use crate::tools::{FailedStep, Tool, ToolsError, ToolsErrorKind};
+use crate::transform::TransformError;
 use crate::{PublisherError, PublisherErrorKind, SecretsError, StoreError};
 
 /// A failure the Owner can see: a plain-language title, the likely cause and
@@ -31,6 +33,38 @@ impl Failure {
                     The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then paste the links again".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn job_not_saved(error: StoreError) -> Self {
+        Self {
+            title: "Couldn't save a Job's progress".into(),
+            cause: "vidpipe couldn't write its saved data, so after a relaunch this Job \
+                    may repeat a Stage it already finished. The disk may be full or unavailable."
+                .into(),
+            action: "Free up disk space".into(),
+            details: error.details,
+        }
+    }
+
+    /// A Fetch failed. Ticket #5 splits this into categories.
+    pub(crate) fn fetch_failed(error: FetchError) -> Self {
+        Self {
+            title: "TikTok download failed".into(),
+            cause: "TikTok may have changed its site, or the video may be private, \
+                    deleted or unavailable, or your internet connection may be down."
+                .into(),
+            action: "Update tools, then retry".into(),
+            details: error.details,
+        }
+    }
+
+    pub(crate) fn transform_failed(name: &str, error: TransformError) -> Self {
+        Self {
+            title: format!("{name} failed"),
+            cause: format!("The {name} Transform couldn't finish this video."),
+            action: "Retry".into(),
             details: error.details,
         }
     }

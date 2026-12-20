@@ -41,11 +41,14 @@ Later adapters go in sibling crates named after their port: `crates/fetcher-ytdl
 - Test everything: `cargo test --workspace`
 - One test file: `cargo test -p vidpipe-core --test add_links`
 - Real tool downloads (network, ignored by default): `cargo test -p vidpipe-fetcher-ytdlp --test real_tools -- --ignored`
+- Real TikTok fetch (network, ignored by default; `VIDPIPE_YT_DLP`/`VIDPIPE_FFMPEG` name the tools):
+  `cargo test -p vidpipe-fetcher-ytdlp --test real_fetch -- --ignored`
 - Lint: `cargo clippy --workspace --all-targets` and `cargo fmt --all`
 - Run the app (macOS): `cargo run -p vidpipe-app`
 
 Tests drive the core's public API against fakes; adapters get contract tests
 (`crates/store-sqlite/tests/`, `crates/publisher-facebook/tests/` against a local
-fake Graph API). The real-Keychain test is ignored by default; on a Mac run
+fake Graph API, and `crates/fetcher-ytdlp/tests/fetch_contract.rs` on recorded yt-dlp JSON
+in `tests/fixtures/`). The real-Keychain test is ignored by default; on a Mac run
 `cargo test -p vidpipe-secrets-keychain -- --ignored`. GPUI views aren't unit-tested.
 On Linux, building the app crate needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`.

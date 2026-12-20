@@ -1,6 +1,7 @@
 //! vidpipe's GPUI app. It renders the pipeline core's read model and sends it
 //! commands; all domain behaviour lives in `vidpipe-core`.
 
+mod job_view;
 mod menus;
 mod tools_view;
 mod workspace;
@@ -9,12 +10,14 @@ use std::path::PathBuf;
 
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme};
-use vidpipe_core::{Failure, Pipeline};
+use vidpipe_core::{Failure, Pipeline, Transform};
+use vidpipe_fetcher_ytdlp::fetch::YtDlpFetcher;
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_publisher_facebook::GraphPublisher;
 use vidpipe_secrets_keychain::KeychainSecrets;
 use vidpipe_store_sqlite::SqliteStore;
 
+use crate::job_view::JobWorker;
 use crate::workspace::Workspace;
 
 fn main() {
@@ -25,8 +28,14 @@ fn main() {
             menus::install(cx);
             cx.activate(true);
 
-            let pipeline = open_pipeline();
+            // The Transforms each Job runs between Fetch and Review, in order.
+            // None in v1.
+            let transforms: Vec<Box<dyn Transform>> = Vec::new();
+            let names: Vec<String> = transforms.iter().map(|t| t.name().to_owned()).collect();
+            let pipeline = open_pipeline().map(|p| p.with_transforms(names));
             let tools = ManagedTools::new(support_dir());
+            let fetcher = YtDlpFetcher::with_tools(&tools, library_dir());
+            let jobs = JobWorker::new(Box::new(fetcher), transforms);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -44,7 +53,7 @@ fn main() {
                         Theme::sync_system_appearance(Some(window), cx)
                     })
                     .detach();
-                let workspace = cx.new(|cx| Workspace::new(pipeline, tools, window, cx));
+                let workspace = cx.new(|cx| Workspace::new(pipeline, tools, jobs, window, cx));
                 cx.new(|cx| Root::new(workspace, window, cx))
             })
             .detach_and_log_err(cx);
@@ -80,4 +89,11 @@ fn support_dir() -> PathBuf {
     // If this fails, opening the database fails too and says why.
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// The Library: `~/Movies/vidpipe` on macOS. Choosing it is a later ticket.
+fn library_dir() -> PathBuf {
+    dirs::video_dir()
+        .map(|dir| dir.join("vidpipe"))
+        .unwrap_or_else(|| support_dir().join("Library"))
 }

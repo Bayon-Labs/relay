@@ -1,0 +1,253 @@
+//! Contract tests for the yt-dlp Fetcher: yt-dlp's JSON metadata and progress
+//! output are the boundary (ADR-0002).
+//!
+//! Fixtures in `tests/fixtures/`:
+//! - `tiktok_english.json`: recorded with `yt-dlp -J -f <FORMAT>` (yt-dlp
+//!   2026.12.12) from a public TikTok video, with signed URLs, cookies,
+//!   headers, thumbnails and account IDs stripped.
+//! - `tiktok_chinese_handbuilt.json`, `tiktok_watermarked_handbuilt.json`:
+//!   hand-built from the recorded one (no public Chinese video could be
+//!   listed from the build container).
+//! - `progress_stdout.txt`: recorded yt-dlp stdout with vidpipe's progress
+//!   template, from a local download.
+
+use std::path::Path;
+use std::time::Duration;
+
+use vidpipe_core::{FetchProgress, Fetcher, Language};
+use vidpipe_fetcher_ytdlp::fetch::{FORMAT, VideoMetadata, YtDlpFetcher, parse_progress};
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[test]
+fn recorded_tiktok_json_parses_into_the_expected_metadata() {
+    let metadata = VideoMetadata::parse(&fixture("tiktok_english.json")).unwrap();
+
+    assert_eq!(
+        metadata,
+        VideoMetadata {
+            video_id: "6718335390845095173".into(),
+            author: "scout2015".into(),
+            description: "Scramble up ur name & I’ll try to guess it😍❤️ #foryoupage #petsoftiktok #aesthetic"
+                .into(),
+            title: "Scramble up ur name & I’ll try to guess it😍❤️ #foryoupage #petsoftikt...".into(),
+            duration: Duration::from_secs(10),
+            width: 720,
+            height: 1280,
+            size: Some(1_542_130),
+            ext: "mp4".into(),
+        }
+    );
+    assert_eq!(Language::detect(&metadata.description), Language::English);
+}
+
+#[test]
+fn a_chinese_description_is_captured_in_full_and_detected_as_chinese() {
+    let metadata = VideoMetadata::parse(&fixture("tiktok_chinese_handbuilt.json")).unwrap();
+
+    assert_eq!(
+        metadata.description,
+        "霸道总裁爱上我 第1集 她终于知道了真相 #短剧 #霸道总裁 #fyp"
+    );
+    assert_eq!(metadata.author, "example_drama");
+    assert_eq!(metadata.duration, Duration::from_secs(61));
+    assert_eq!((metadata.width, metadata.height), (1080, 1920));
+    assert_eq!(metadata.size, None);
+    assert_eq!(Language::detect(&metadata.description), Language::Chinese);
+}
+
+#[test]
+fn a_watermarked_format_is_refused() {
+    let error = VideoMetadata::parse(&fixture("tiktok_watermarked_handbuilt.json")).unwrap_err();
+
+    assert!(error.details.contains("watermark"), "{}", error.details);
+}
+
+#[test]
+fn the_format_selector_excludes_watermarked_downloads() {
+    // TikTok's own "Download video" format carries a "watermarked" note in
+    // yt-dlp; `!*=?` keeps formats whose note doesn't contain it, or has none.
+    assert_eq!(FORMAT, "b[format_note!*=?watermark]");
+}
+
+#[test]
+fn not_json_is_an_error_with_the_raw_text_kept() {
+    let error = VideoMetadata::parse("WARNING: something").unwrap_err();
+
+    assert!(
+        error.details.contains("WARNING: something"),
+        "{}",
+        error.details
+    );
+}
+
+#[test]
+fn recorded_progress_lines_parse_into_bytes_and_speed() {
+    let progress: Vec<FetchProgress> = fixture("progress_stdout.txt")
+        .lines()
+        .filter_map(parse_progress)
+        .collect();
+
+    assert_eq!(progress.len(), 8);
+    assert_eq!(
+        progress[0],
+        FetchProgress {
+            received: 1024,
+            total: Some(3_000_000),
+            bytes_per_second: None,
+        }
+    );
+    assert_eq!(
+        progress[3],
+        FetchProgress {
+            received: 15360,
+            total: Some(3_000_000),
+            bytes_per_second: Some(13_059_904),
+        }
+    );
+    assert_eq!(progress[7].percent(), Some(8));
+}
+
+#[test]
+fn a_progress_line_with_only_an_estimated_size_uses_the_estimate() {
+    assert_eq!(
+        parse_progress("vidpipe-progress 500 NA 1000.5 NA"),
+        Some(FetchProgress {
+            received: 500,
+            total: Some(1000),
+            bytes_per_second: None,
+        })
+    );
+    assert_eq!(parse_progress("[download] Destination: x.mp4"), None);
+}
+
+#[cfg(unix)]
+mod with_a_fake_yt_dlp {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A shell script standing in for yt-dlp: it records its arguments,
+    /// writes `info` where `--print-to-file` says, prints two progress lines,
+    /// and writes a small video file at the `-o` template.
+    fn fake_yt_dlp(dir: &Path, info: &str, exit: i32) -> std::path::PathBuf {
+        let info_path = dir.join("fake-info.json");
+        std::fs::write(&info_path, info).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{dir}/args.txt"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --print-to-file) info_to="$3"; shift 3 ;;
+    *) shift ;;
+  esac
+done
+cp "{info}" "$info_to"
+echo "[download] Destination: somewhere"
+echo "vidpipe-progress 5 10 NA 2.5"
+echo "vidpipe-progress 10 10 NA 5.0"
+if [ {exit} -ne 0 ]; then
+  echo "ERROR: [TikTok] 1: Unable to extract webpage video data" >&2
+  exit {exit}
+fi
+file=$(echo "$out" | sed -e "s/%(id)s/$(sed -n 's/.*"id": "\([0-9]*\)".*/\1/p' "{info}" | head -1)/" -e 's/%(ext)s/mp4/')
+printf 'not really a video' > "$file"
+"#,
+            dir = dir.display(),
+            info = info_path.display(),
+        );
+        let path = dir.join("yt-dlp");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_fetch_saves_the_video_into_the_library_and_reports_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("Library");
+        let yt_dlp = fake_yt_dlp(dir.path(), &fixture("tiktok_english.json"), 0);
+        let mut fetcher = YtDlpFetcher::new(yt_dlp, dir.path().join("no-ffmpeg"), &library);
+        let mut progress = Vec::new();
+
+        let video = fetcher
+            .fetch(
+                "https://www.tiktok.com/@scout2015/video/6718335390845095173",
+                &mut |p| progress.push(p),
+            )
+            .unwrap();
+
+        assert_eq!(video.video_id, "6718335390845095173");
+        assert_eq!(video.file, library.join("6718335390845095173.mp4"));
+        assert!(video.file.exists());
+        assert_eq!(
+            video.size,
+            "not really a video".len() as u64,
+            "size is the file's"
+        );
+        assert_eq!(video.poster, None, "no ffmpeg, so no poster");
+        assert_eq!(
+            progress.last(),
+            Some(&FetchProgress {
+                received: 10,
+                total: Some(10),
+                bytes_per_second: Some(5),
+            })
+        );
+        let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+        assert_eq!(after("-f"), FORMAT);
+        assert!(args.contains(&"--no-playlist"));
+        assert_eq!(
+            args.last(),
+            Some(&"https://www.tiktok.com/@scout2015/video/6718335390845095173")
+        );
+    }
+
+    #[test]
+    fn a_failed_yt_dlp_run_keeps_its_error_output_for_show_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let yt_dlp = fake_yt_dlp(dir.path(), &fixture("tiktok_english.json"), 1);
+        let mut fetcher = YtDlpFetcher::new(
+            yt_dlp,
+            dir.path().join("no-ffmpeg"),
+            dir.path().join("Library"),
+        );
+
+        let error = fetcher
+            .fetch("https://www.tiktok.com/@a/video/1", &mut |_| {})
+            .unwrap_err();
+
+        assert!(
+            error
+                .details
+                .contains("ERROR: [TikTok] 1: Unable to extract webpage video data"),
+            "{}",
+            error.details
+        );
+    }
+
+    #[test]
+    fn a_missing_yt_dlp_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fetcher = YtDlpFetcher::new(
+            dir.path().join("missing"),
+            dir.path().join("no-ffmpeg"),
+            dir.path().join("Library"),
+        );
+
+        let error = fetcher
+            .fetch("https://www.tiktok.com/@a/video/1", &mut |_| {})
+            .unwrap_err();
+
+        assert!(error.details.contains("yt-dlp"), "{}", error.details);
+    }
+}

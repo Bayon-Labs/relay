@@ -11,6 +11,9 @@ pub trait Store: Send {
     fn load_facebook(&mut self) -> Result<FacebookRecord, StoreError>;
     /// Replaces the saved Facebook connection, all or none.
     fn save_facebook(&mut self, record: &FacebookRecord) -> Result<(), StoreError>;
+    /// Saves a Job's video, Stage, status, fetched info and failure, at every
+    /// Stage change. Download progress isn't saved.
+    fn update_job(&mut self, job: &Job) -> Result<(), StoreError>;
 }
 
 /// A Store failure, carrying the raw error for "Show details". The core turns

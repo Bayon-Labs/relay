@@ -3,12 +3,13 @@
 //! One database file in the app's support directory. The schema is versioned
 //! with SQLite's `user_version`; add a step to [`MIGRATIONS`] to change it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use vidpipe_core::{
-    FacebookAccount, FacebookRecord, Job, JobId, JobStatus, Page, PageAvailability, PageId, Stage,
-    Store, StoreError, VideoRef,
+    FacebookAccount, FacebookRecord, Failure, Job, JobId, JobStatus, Language, Page,
+    PageAvailability, PageId, Stage, Store, StoreError, VideoInfo, VideoRef,
 };
 
 /// Schema migrations, applied in order. Index + 1 is the `user_version`.
@@ -35,7 +36,27 @@ const MIGRATIONS: &[&str] = &[
         name         TEXT    NOT NULL,
         availability TEXT    NOT NULL
     );",
+    // 3, Fetch (#4): what Fetch found (all NULL until then), and the last failure.
+    "ALTER TABLE jobs ADD COLUMN info_video_id    TEXT;
+     ALTER TABLE jobs ADD COLUMN info_author      TEXT;
+     ALTER TABLE jobs ADD COLUMN info_description TEXT;
+     ALTER TABLE jobs ADD COLUMN info_duration_ms INTEGER;
+     ALTER TABLE jobs ADD COLUMN info_width       INTEGER;
+     ALTER TABLE jobs ADD COLUMN info_height      INTEGER;
+     ALTER TABLE jobs ADD COLUMN info_size        INTEGER;
+     ALTER TABLE jobs ADD COLUMN info_language    TEXT;
+     ALTER TABLE jobs ADD COLUMN info_file        TEXT;
+     ALTER TABLE jobs ADD COLUMN info_poster      TEXT;
+     ALTER TABLE jobs ADD COLUMN failure_title    TEXT;
+     ALTER TABLE jobs ADD COLUMN failure_cause    TEXT;
+     ALTER TABLE jobs ADD COLUMN failure_action   TEXT;
+     ALTER TABLE jobs ADD COLUMN failure_details  TEXT;",
 ];
+
+const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
+    info_video_id, info_author, info_description, info_duration_ms, info_width, info_height,
+    info_size, info_language, info_file, info_poster,
+    failure_title, failure_cause, failure_action, failure_details";
 
 pub struct SqliteStore {
     conn: Connection,
@@ -68,34 +89,57 @@ impl Store for SqliteStore {
     fn load_queue(&mut self) -> Result<Vec<Job>, StoreError> {
         let mut statement = self
             .conn
-            .prepare(
-                "SELECT id, video_kind, video, source_url, stage, status
-                 FROM jobs ORDER BY position",
+            .prepare(&format!("SELECT {JOB_COLUMNS} FROM jobs ORDER BY position"))
+            .map_err(raw)?;
+        let rows = statement.query_map([], SavedJob::read).map_err(raw)?;
+        rows.map(|row| row.map_err(raw)?.into_job()).collect()
+    }
+
+    fn update_job(&mut self, job: &Job) -> Result<(), StoreError> {
+        let (video_kind, video) = video_to_columns(&job.video);
+        let info = job.info.as_ref();
+        let failure = job.failure.as_ref();
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE jobs SET video_kind = ?2, video = ?3, stage = ?4, status = ?5,
+                    info_video_id = ?6, info_author = ?7, info_description = ?8,
+                    info_duration_ms = ?9, info_width = ?10, info_height = ?11, info_size = ?12,
+                    info_language = ?13, info_file = ?14, info_poster = ?15,
+                    failure_title = ?16, failure_cause = ?17, failure_action = ?18,
+                    failure_details = ?19
+                 WHERE id = ?1",
+                params![
+                    job.id.0 as i64,
+                    video_kind,
+                    video,
+                    stage_to_column(job.stage),
+                    status_to_column(job.status),
+                    info.map(|i| &i.video_id),
+                    info.map(|i| &i.author),
+                    info.map(|i| &i.description),
+                    info.map(|i| i.duration.as_millis() as i64),
+                    info.map(|i| i.width),
+                    info.map(|i| i.height),
+                    info.map(|i| i.size as i64),
+                    info.map(|i| language_to_column(i.language)),
+                    info.map(|i| i.file.to_string_lossy().into_owned()),
+                    info.and_then(|i| i.poster.as_ref())
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    failure.map(|f| &f.title),
+                    failure.map(|f| &f.cause),
+                    failure.map(|f| &f.action),
+                    failure.map(|f| &f.details),
+                ],
             )
             .map_err(raw)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(raw)?;
-        rows.map(|row| {
-            let (id, video_kind, video, source_url, stage, status) = row.map_err(raw)?;
-            Ok(Job {
-                id: JobId(id as u64),
-                video: video_from_columns(&video_kind, video)?,
-                source_url,
-                stage: stage_from_column(&stage)?,
-                status: status_from_column(&status)?,
-            })
-        })
-        .collect()
+        if changed == 0 {
+            return Err(StoreError::new(format!(
+                "no saved job with id {}",
+                job.id.0
+            )));
+        }
+        Ok(())
     }
 
     fn append_jobs(&mut self, jobs: &[Job]) -> Result<(), StoreError> {
@@ -243,28 +287,127 @@ fn video_from_columns(kind: &str, value: String) -> Result<VideoRef, StoreError>
     }
 }
 
-fn stage_to_column(stage: Stage) -> &'static str {
+/// A row of `jobs`, as read.
+struct SavedJob {
+    id: i64,
+    video_kind: String,
+    video: String,
+    source_url: String,
+    stage: String,
+    status: String,
+    info_video_id: Option<String>,
+    info_author: Option<String>,
+    info_description: Option<String>,
+    info_duration_ms: Option<i64>,
+    info_width: Option<u32>,
+    info_height: Option<u32>,
+    info_size: Option<i64>,
+    info_language: Option<String>,
+    info_file: Option<String>,
+    info_poster: Option<String>,
+    failure_title: Option<String>,
+    failure_cause: Option<String>,
+    failure_action: Option<String>,
+    failure_details: Option<String>,
+}
+
+impl SavedJob {
+    /// Reads a row selected with [`JOB_COLUMNS`].
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            video_kind: row.get(1)?,
+            video: row.get(2)?,
+            source_url: row.get(3)?,
+            stage: row.get(4)?,
+            status: row.get(5)?,
+            info_video_id: row.get(6)?,
+            info_author: row.get(7)?,
+            info_description: row.get(8)?,
+            info_duration_ms: row.get(9)?,
+            info_width: row.get(10)?,
+            info_height: row.get(11)?,
+            info_size: row.get(12)?,
+            info_language: row.get(13)?,
+            info_file: row.get(14)?,
+            info_poster: row.get(15)?,
+            failure_title: row.get(16)?,
+            failure_cause: row.get(17)?,
+            failure_action: row.get(18)?,
+            failure_details: row.get(19)?,
+        })
+    }
+
+    fn into_job(self) -> Result<Job, StoreError> {
+        let info = match self.info_video_id {
+            None => None,
+            Some(video_id) => Some(VideoInfo {
+                video_id,
+                author: self.info_author.unwrap_or_default(),
+                description: self.info_description.unwrap_or_default(),
+                duration: Duration::from_millis(self.info_duration_ms.unwrap_or(0) as u64),
+                width: self.info_width.unwrap_or(0),
+                height: self.info_height.unwrap_or(0),
+                size: self.info_size.unwrap_or(0) as u64,
+                language: language_from_column(self.info_language.as_deref().unwrap_or(""))?,
+                file: PathBuf::from(self.info_file.unwrap_or_default()),
+                poster: self.info_poster.map(PathBuf::from),
+            }),
+        };
+        let failure = self.failure_title.map(|title| Failure {
+            title,
+            cause: self.failure_cause.unwrap_or_default(),
+            action: self.failure_action.unwrap_or_default(),
+            details: self.failure_details.unwrap_or_default(),
+        });
+        let mut job = Job::new(
+            JobId(self.id as u64),
+            video_from_columns(&self.video_kind, self.video)?,
+            self.source_url,
+        );
+        job.stage = stage_from_column(&self.stage)?;
+        job.status = status_from_column(&self.status)?;
+        job.info = info;
+        job.failure = failure;
+        Ok(job)
+    }
+}
+
+fn stage_to_column(stage: Stage) -> String {
     match stage {
-        Stage::Fetch => "fetch",
+        Stage::Fetch => "fetch".to_owned(),
+        Stage::Transform(index) => format!("transform:{index}"),
+        Stage::Review => "review".to_owned(),
     }
 }
 
 fn stage_from_column(value: &str) -> Result<Stage, StoreError> {
     match value {
         "fetch" => Ok(Stage::Fetch),
-        other => Err(corrupt("stage", other)),
+        "review" => Ok(Stage::Review),
+        other => other
+            .strip_prefix("transform:")
+            .and_then(|index| index.parse().ok())
+            .map(Stage::Transform)
+            .ok_or_else(|| corrupt("stage", other)),
     }
 }
 
 fn status_to_column(status: JobStatus) -> &'static str {
     match status {
         JobStatus::Waiting => "waiting",
+        JobStatus::Running => "running",
+        JobStatus::ReadyForReview => "ready_for_review",
+        JobStatus::Failed => "failed",
     }
 }
 
 fn status_from_column(value: &str) -> Result<JobStatus, StoreError> {
     match value {
         "waiting" => Ok(JobStatus::Waiting),
+        "running" => Ok(JobStatus::Running),
+        "ready_for_review" => Ok(JobStatus::ReadyForReview),
+        "failed" => Ok(JobStatus::Failed),
         other => Err(corrupt("status", other)),
     }
 }
@@ -285,5 +428,20 @@ fn availability_from_column(value: &str) -> Result<PageAvailability, StoreError>
         other => Err(StoreError::new(format!(
             "unexpected value {other:?} in pages.availability"
         ))),
+    }
+}
+
+fn language_to_column(language: Language) -> &'static str {
+    match language {
+        Language::Chinese => "zh",
+        Language::English => "en",
+    }
+}
+
+fn language_from_column(value: &str) -> Result<Language, StoreError> {
+    match value {
+        "zh" => Ok(Language::Chinese),
+        "en" => Ok(Language::English),
+        other => Err(corrupt("info_language", other)),
     }
 }

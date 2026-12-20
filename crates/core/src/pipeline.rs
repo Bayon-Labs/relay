@@ -1,8 +1,11 @@
 use crate::facebook::Facebook;
+use crate::fetch::{FetchReport, FetchRequest, FetchStep, FetchedVideo};
 use crate::link::{FoundLink, find_links};
 use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
+use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
 use crate::{
-    FacebookModel, Failure, Job, JobId, JobStatus, Notice, PageId, Publisher, Secrets, Stage, Store,
+    FacebookModel, Failure, Job, JobId, JobStatus, Language, Notice, PageId, Publisher, Secrets,
+    Stage, Store, VideoInfo, VideoRef,
 };
 
 /// What the app asks the core to do.
@@ -33,6 +36,12 @@ pub enum Command {
     SetDefaultPage { page: PageId },
     /// Forget the Facebook account, its Pages and their tokens.
     DisconnectFacebook,
+    /// Progress from the fetch the app is doing on a background task.
+    RecordFetch(FetchReport),
+    /// Progress from the Transform the app is running on a background task.
+    RecordTransform(TransformReport),
+    /// The Owner pressed Retry on a failed Job: run its failed Stage again.
+    RetryJob(JobId),
 }
 
 /// What changed after a [`Command`].
@@ -55,6 +64,16 @@ pub enum Event {
     ToolsRunRequested(ToolsRun),
     /// The tools status in the read model changed.
     ToolsChanged,
+    /// The app should do this fetch with [`crate::run_fetch`] on a background
+    /// task, feeding its reports back with [`Command::RecordFetch`].
+    FetchRequested(FetchRequest),
+    /// The app should run this Transform with [`crate::run_transform`] on a
+    /// background task, feeding its reports back with [`Command::RecordTransform`].
+    TransformRequested(TransformRequest),
+    /// A Job's Stage, status, info or progress changed.
+    JobChanged(JobId),
+    /// A Job reached Review and waits for the Owner.
+    ReadyForReview(JobId),
 }
 
 /// A snapshot of everything the app renders.
@@ -79,12 +98,23 @@ pub struct Pipeline<S: Store> {
     model: ReadModel,
     next_id: u64,
     facebook: Option<Facebook>,
+    /// The names of the Transforms each Job runs between Fetch and Review,
+    /// in order. Empty in v1.
+    transforms: Vec<String>,
 }
 
 impl<S: Store> Pipeline<S> {
     /// Opens the pipeline, restoring the saved Queue from `store`.
+    ///
+    /// A Job that was running when vidpipe quit waits to run its Stage
+    /// again: the last finished Stage is what was saved.
     pub fn open(mut store: S) -> Result<Self, Failure> {
-        let queue = store.load_queue().map_err(Failure::queue_not_loaded)?;
+        let mut queue = store.load_queue().map_err(Failure::queue_not_loaded)?;
+        for job in &mut queue {
+            if job.status == JobStatus::Running {
+                job.status = JobStatus::Waiting;
+            }
+        }
         let next_id = queue.iter().map(|j| j.id.0).max().unwrap_or(0) + 1;
         Ok(Self {
             store,
@@ -97,6 +127,7 @@ impl<S: Store> Pipeline<S> {
             },
             next_id,
             facebook: None,
+            transforms: Vec::new(),
         })
     }
 
@@ -116,11 +147,30 @@ impl<S: Store> Pipeline<S> {
         self
     }
 
+    /// Sets the Transforms each Job runs between Fetch and Review, by name,
+    /// in order. The app runs the matching [`crate::Transform`] for each
+    /// [`Event::TransformRequested`] index.
+    pub fn with_transforms(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.transforms = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The Transforms' names, in order.
+    pub fn transforms(&self) -> &[String] {
+        &self.transforms
+    }
+
     pub fn read_model(&self) -> &ReadModel {
         &self.model
     }
 
     pub fn execute(&mut self, command: Command) -> Vec<Event> {
+        let mut events = self.handle(command);
+        events.extend(self.start_next());
+        events
+    }
+
+    fn handle(&mut self, command: Command) -> Vec<Event> {
         match command {
             Command::AddLinks { text } => self.add_links(&text),
             Command::CheckTools => self.start_tools(ToolsRun::Launch),
@@ -149,7 +199,189 @@ impl<S: Store> Pipeline<S> {
             Command::DisconnectFacebook => {
                 self.on_facebook(|fb, store, model| fb.disconnect(store, model))
             }
+            Command::RecordFetch(report) => self.record_fetch(report),
+            Command::RecordTransform(report) => self.record_transform(report),
+            Command::RetryJob(id) => self.retry_job(id),
         }
+    }
+
+    /// Starts the first waiting Job in Queue order, unless one is running.
+    /// Fetch also waits for the tools to be installed and not being updated.
+    fn start_next(&mut self) -> Vec<Event> {
+        let queue = &self.model.queue;
+        if queue.iter().any(|j| j.status == JobStatus::Running) {
+            return Vec::new();
+        }
+        let Some(index) = queue.iter().position(|j| j.status == JobStatus::Waiting) else {
+            return Vec::new();
+        };
+        let stage = queue[index].stage;
+        if stage == Stage::Fetch && !(self.model.tools.ready() && !self.model.tools.is_running()) {
+            return Vec::new();
+        }
+        let job = &mut self.model.queue[index];
+        let id = job.id;
+        let request = match stage {
+            Stage::Fetch => Event::FetchRequested(FetchRequest {
+                job: id,
+                url: job.source_url.clone(),
+            }),
+            Stage::Transform(transform) => {
+                let Some(info) = &job.info else {
+                    // Can't happen: a Job only leaves Fetch with its info.
+                    return Vec::new();
+                };
+                Event::TransformRequested(TransformRequest {
+                    job: id,
+                    index: transform,
+                    input: TransformInput {
+                        video_id: info.video_id.clone(),
+                        file: info.file.clone(),
+                        description: info.description.clone(),
+                        language: info.language,
+                    },
+                })
+            }
+            Stage::Review => return Vec::new(),
+        };
+        job.status = JobStatus::Running;
+        job.failure = None;
+        job.download = None;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events.push(request);
+        events
+    }
+
+    fn job_index(&self, id: JobId) -> Option<usize> {
+        self.model.queue.iter().position(|j| j.id == id)
+    }
+
+    /// Saves the Job at `index`; a failure becomes an alert.
+    fn save(&mut self, index: usize) -> Option<Event> {
+        let error = self.store.update_job(&self.model.queue[index]).err()?;
+        Some(self.alert(Failure::job_not_saved(error)))
+    }
+
+    fn alert(&mut self, failure: Failure) -> Event {
+        self.model.alerts.push(failure.clone());
+        Event::Failed(failure)
+    }
+
+    /// The Job at `index` finished its Stage: move it to the next one.
+    fn advance(&mut self, index: usize) -> Vec<Event> {
+        let transforms = self.transforms.len();
+        let job = &mut self.model.queue[index];
+        let next = match job.stage {
+            Stage::Fetch => Stage::Transform(0),
+            Stage::Transform(i) => Stage::Transform(i + 1),
+            Stage::Review => Stage::Review,
+        };
+        job.stage = match next {
+            Stage::Transform(i) if i >= transforms => Stage::Review,
+            other => other,
+        };
+        job.download = None;
+        job.status = if job.stage == Stage::Review {
+            JobStatus::ReadyForReview
+        } else {
+            JobStatus::Waiting
+        };
+        let id = job.id;
+        let ready = job.status == JobStatus::ReadyForReview;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        if ready {
+            events.push(Event::ReadyForReview(id));
+        }
+        events
+    }
+
+    /// The running Job at `index` failed its Stage.
+    fn fail(&mut self, index: usize, failure: Failure) -> Vec<Event> {
+        let job = &mut self.model.queue[index];
+        job.status = JobStatus::Failed;
+        job.download = None;
+        job.failure = Some(failure.clone());
+        let id = job.id;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events.push(self.alert(failure));
+        events
+    }
+
+    /// The running Job's index, if `id` is it.
+    fn running(&self, id: JobId) -> Option<usize> {
+        self.job_index(id)
+            .filter(|&i| self.model.queue[i].status == JobStatus::Running)
+    }
+
+    fn record_fetch(&mut self, report: FetchReport) -> Vec<Event> {
+        let Some(index) = self.running(report.job) else {
+            return Vec::new();
+        };
+        if self.model.queue[index].stage != Stage::Fetch {
+            return Vec::new();
+        }
+        match report.step {
+            FetchStep::Progress(progress) => {
+                self.model.queue[index].download = Some(progress);
+                vec![Event::JobChanged(report.job)]
+            }
+            FetchStep::Fetched(video) => {
+                let job = &mut self.model.queue[index];
+                job.video = VideoRef::VideoId(video.video_id.clone());
+                job.info = Some(video_info(video));
+                self.advance(index)
+            }
+            FetchStep::Failed(error) => self.fail(index, Failure::fetch_failed(error)),
+        }
+    }
+
+    fn record_transform(&mut self, report: TransformReport) -> Vec<Event> {
+        let Some(index) = self.running(report.job) else {
+            return Vec::new();
+        };
+        if self.model.queue[index].stage != Stage::Transform(report.index) {
+            return Vec::new();
+        }
+        match report.step {
+            TransformStep::Progress(_) => Vec::new(),
+            TransformStep::Done(output) => {
+                if let Some(info) = &mut self.model.queue[index].info {
+                    if let Some(file) = output.file {
+                        info.file = file;
+                    }
+                    if let Some(description) = output.description {
+                        info.description = description;
+                    }
+                }
+                self.advance(index)
+            }
+            TransformStep::Failed(error) => {
+                let name = self
+                    .transforms
+                    .get(report.index)
+                    .cloned()
+                    .unwrap_or_else(|| "A Transform".to_owned());
+                self.fail(index, Failure::transform_failed(&name, error))
+            }
+        }
+    }
+
+    fn retry_job(&mut self, id: JobId) -> Vec<Event> {
+        let Some(index) = self.job_index(id) else {
+            return Vec::new();
+        };
+        let job = &mut self.model.queue[index];
+        if job.status != JobStatus::Failed {
+            return Vec::new();
+        }
+        job.status = JobStatus::Waiting;
+        job.failure = None;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events
     }
 
     fn start_tools(&mut self, run: ToolsRun) -> Vec<Event> {
@@ -204,13 +436,7 @@ impl<S: Store> Pipeline<S> {
                     }
                     let id = JobId(self.next_id);
                     self.next_id += 1;
-                    jobs.push(Job {
-                        id,
-                        video,
-                        source_url: url,
-                        stage: Stage::Fetch,
-                        status: JobStatus::Waiting,
-                    });
+                    jobs.push(Job::new(id, video, url));
                     events.push(Event::JobAdded(id));
                 }
             }
@@ -232,5 +458,29 @@ impl<S: Store> Pipeline<S> {
     fn notify(&mut self, notice: Notice) -> Event {
         self.model.notices.push(notice.clone());
         Event::Notice(notice)
+    }
+}
+
+fn video_info(video: FetchedVideo) -> VideoInfo {
+    let language = Language::detect(if video.description.is_empty() {
+        &video.title
+    } else {
+        &video.description
+    });
+    VideoInfo {
+        video_id: video.video_id,
+        author: video.author,
+        description: if video.description.is_empty() {
+            video.title
+        } else {
+            video.description
+        },
+        duration: video.duration,
+        width: video.width,
+        height: video.height,
+        size: video.size,
+        language,
+        file: video.file,
+        poster: video.poster,
     }
 }

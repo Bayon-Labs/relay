@@ -1,0 +1,285 @@
+//! The real [`Fetcher`]: runs the managed yt-dlp to download a TikTok video,
+//! watermark-free, into the Library (ADR-0002).
+//!
+//! yt-dlp's JSON metadata (`%()j`, the same as `-J`) and its progress lines
+//! are the contract; see `tests/fetch_contract.rs` and its fixtures.
+//!
+//! One run of yt-dlp does everything:
+//! - `-f FORMAT` picks the best single-file format that isn't TikTok's
+//!   watermarked "Download video" format.
+//! - `--print-to-file %()j` writes the metadata before the download starts.
+//! - `--progress-template` prints machine-readable progress on stdout.
+//! - `-o <Library>/<video id>.<ext>` saves the file; `--continue` (the
+//!   default) picks up a `.part` file left by an earlier, interrupted run.
+//!
+//! Afterwards ffmpeg grabs one frame as the poster for the Review preview.
+
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::Deserialize;
+use vidpipe_core::{FetchError, FetchProgress, FetchedVideo, Fetcher, Tool};
+
+use crate::tools::ManagedTools;
+
+/// yt-dlp's format selector: the best format with both video and audio whose
+/// note doesn't mention a watermark (or that has no note at all).
+pub const FORMAT: &str = "b[format_note!*=?watermark]";
+
+/// The prefix of vidpipe's progress lines on yt-dlp's stdout.
+const PROGRESS_PREFIX: &str = "vidpipe-progress ";
+
+const PROGRESS_TEMPLATE: &str = "download:vidpipe-progress %(progress.downloaded_bytes)s \
+     %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s";
+
+/// What yt-dlp's JSON says about a video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoMetadata {
+    pub video_id: String,
+    /// The TikTok handle (`uploader`), or the display name if there's none.
+    pub author: String,
+    /// The full Description, hashtags included.
+    pub description: String,
+    pub title: String,
+    pub duration: Duration,
+    pub width: u32,
+    pub height: u32,
+    /// The size yt-dlp expects, when it knows.
+    pub size: Option<u64>,
+    /// The file extension of the chosen format.
+    pub ext: String,
+}
+
+/// The fields of yt-dlp's info JSON that vidpipe reads.
+#[derive(Deserialize)]
+struct Info {
+    id: String,
+    #[serde(default)]
+    uploader: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    filesize: Option<u64>,
+    #[serde(default)]
+    filesize_approx: Option<f64>,
+    #[serde(default)]
+    ext: Option<String>,
+    #[serde(default)]
+    format_note: Option<String>,
+    #[serde(default)]
+    format_id: Option<String>,
+}
+
+impl VideoMetadata {
+    /// Parses yt-dlp's info JSON for one video with its format chosen.
+    /// A watermarked format is refused.
+    pub fn parse(json: &str) -> Result<Self, FetchError> {
+        let info: Info = serde_json::from_str(json).map_err(|error| {
+            let start: String = json.chars().take(500).collect();
+            FetchError::new(format!(
+                "yt-dlp's metadata couldn't be read: {error}\n{start}"
+            ))
+        })?;
+        if let Some(note) = &info.format_note
+            && note.to_ascii_lowercase().contains("watermark")
+        {
+            return Err(FetchError::new(format!(
+                "yt-dlp chose a watermarked format ({}: {note})",
+                info.format_id.as_deref().unwrap_or("unknown")
+            )));
+        }
+        let title = info.title.unwrap_or_default();
+        Ok(Self {
+            video_id: info.id,
+            author: info.uploader.or(info.channel).unwrap_or_default(),
+            description: info.description.unwrap_or_else(|| title.clone()),
+            title,
+            duration: Duration::from_secs_f64(info.duration.unwrap_or(0.0).max(0.0)),
+            width: info.width.unwrap_or(0),
+            height: info.height.unwrap_or(0),
+            size: info.filesize.or(info.filesize_approx.map(|s| s as u64)),
+            ext: info.ext.unwrap_or_else(|| "mp4".into()),
+        })
+    }
+}
+
+/// Parses one of vidpipe's progress lines from yt-dlp's stdout:
+/// `vidpipe-progress <downloaded> <total> <estimated total> <bytes/s>`, where
+/// any value yt-dlp doesn't know is `NA`.
+pub fn parse_progress(line: &str) -> Option<FetchProgress> {
+    let mut fields = line.trim().strip_prefix(PROGRESS_PREFIX)?.split(' ');
+    let mut next = || {
+        fields
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|v| v as u64)
+    };
+    let received = next()?;
+    let total = next();
+    let estimate = next();
+    let bytes_per_second = next();
+    Some(FetchProgress {
+        received,
+        total: total.or(estimate),
+        bytes_per_second,
+    })
+}
+
+/// Fetches with the managed yt-dlp into the Library folder.
+pub struct YtDlpFetcher {
+    yt_dlp: PathBuf,
+    ffmpeg: PathBuf,
+    library: PathBuf,
+}
+
+impl YtDlpFetcher {
+    pub fn new(
+        yt_dlp: impl Into<PathBuf>,
+        ffmpeg: impl Into<PathBuf>,
+        library: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            yt_dlp: yt_dlp.into(),
+            ffmpeg: ffmpeg.into(),
+            library: library.into(),
+        }
+    }
+
+    /// Uses the tools `tools` manages.
+    pub fn with_tools(tools: &ManagedTools, library: impl Into<PathBuf>) -> Self {
+        Self::new(tools.path(Tool::YtDlp), tools.path(Tool::Ffmpeg), library)
+    }
+
+    /// Where yt-dlp writes a fetch's metadata. Deleted afterwards.
+    fn info_path(&self) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.library
+            .join(".vidpipe")
+            .join(format!("fetch-{}-{n}.info.json", std::process::id()))
+    }
+
+    /// Grabs a frame half a second in (or the first, for a shorter video).
+    fn make_poster(&self, video: &Path, poster: &Path) -> Option<PathBuf> {
+        let status = Command::new(&self.ffmpeg)
+            .args(["-y", "-loglevel", "error", "-ss", "0.5", "-i"])
+            .arg(video)
+            .args(["-frames:v", "1", "-vf", "scale=360:-2"])
+            .arg(poster)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        (status.success() && poster.exists()).then(|| poster.to_owned())
+    }
+}
+
+impl Fetcher for YtDlpFetcher {
+    fn fetch(
+        &mut self,
+        url: &str,
+        progress: &mut dyn FnMut(FetchProgress),
+    ) -> Result<FetchedVideo, FetchError> {
+        let info_path = self.info_path();
+        if let Some(dir) = info_path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| FetchError::new(format!("couldn't create {}: {e}", dir.display())))?;
+        }
+        let output = self.library.join("%(id)s.%(ext)s");
+        let mut child = Command::new(&self.yt_dlp)
+            .args([
+                "--ignore-config",
+                "--no-playlist",
+                "--newline",
+                "--no-colors",
+            ])
+            .args(["--no-mtime", "-f", FORMAT, "--ffmpeg-location"])
+            .arg(&self.ffmpeg)
+            .arg("-o")
+            .arg(&output)
+            .args(["--print-to-file", "%()j"])
+            .arg(&info_path)
+            .args(["--progress-template", PROGRESS_TEMPLATE])
+            .arg("--")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                FetchError::new(format!(
+                    "couldn't run yt-dlp at {}: {e}",
+                    self.yt_dlp.display()
+                ))
+            })?;
+
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let stdout = child.stdout.take().expect("stdout is piped");
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Some(p) = parse_progress(&line) {
+                progress(p);
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|e| FetchError::new(format!("yt-dlp didn't finish: {e}")))?;
+        let errors = errors.join().unwrap_or_default();
+        let info = std::fs::read_to_string(&info_path);
+        let _ = std::fs::remove_file(&info_path);
+        if !status.success() {
+            return Err(FetchError::new(format!(
+                "yt-dlp exited with {status}\n{}",
+                errors.trim()
+            )));
+        }
+        let info = info.map_err(|e| {
+            FetchError::new(format!("yt-dlp wrote no metadata ({e})\n{}", errors.trim()))
+        })?;
+        let metadata = VideoMetadata::parse(&info)?;
+        let file = self
+            .library
+            .join(format!("{}.{}", metadata.video_id, metadata.ext));
+        let size = std::fs::metadata(&file)
+            .map_err(|e| {
+                FetchError::new(format!(
+                    "yt-dlp finished but {} is missing: {e}\n{}",
+                    file.display(),
+                    errors.trim()
+                ))
+            })?
+            .len();
+        let poster = self.make_poster(&file, &file.with_extension("jpg"));
+        Ok(FetchedVideo {
+            video_id: metadata.video_id,
+            author: metadata.author,
+            description: metadata.description,
+            title: metadata.title,
+            duration: metadata.duration,
+            width: metadata.width,
+            height: metadata.height,
+            size,
+            file,
+            poster,
+        })
+    }
+}

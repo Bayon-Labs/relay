@@ -1,3 +1,9 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::Failure;
+use crate::fetch::FetchProgress;
+
 /// Identifies a [`Job`] for its whole life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JobId(pub u64);
@@ -12,15 +18,97 @@ pub enum VideoRef {
     ShortLink(String),
 }
 
-/// One step of a [`Job`].
+/// One step of a [`Job`], in the order they run: Fetch, each Transform in
+/// turn, then Review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Fetch,
+    /// The Transform at this index in the Pipeline's ordered list.
+    Transform(usize),
+    Review,
 }
 
+/// Where a [`Job`] stands in its current [`Stage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
+    /// Waiting its turn in the Queue to run its Stage.
     Waiting,
+    /// Its Stage is running now. Only one Job runs at a time.
+    Running,
+    /// At Review, waiting for the Owner.
+    ReadyForReview,
+    /// Its Stage failed; the Job's `failure` says why.
+    Failed,
+}
+
+/// A video's language, as far as vidpipe can tell from its Description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Chinese,
+    English,
+}
+
+impl Language {
+    /// Chinese if the text has Chinese characters (and no Japanese kana),
+    /// otherwise English. The Owner only posts in these two.
+    pub fn detect(text: &str) -> Self {
+        let han = text.chars().any(is_han);
+        let kana = text
+            .chars()
+            .any(|c| matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}'));
+        if han && !kana {
+            Language::Chinese
+        } else {
+            Language::English
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::Chinese => "Chinese",
+            Language::English => "English",
+        }
+    }
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c,
+        '\u{4E00}'..='\u{9FFF}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{20000}'..='\u{2EBEF}'
+        | '\u{30000}'..='\u{3134F}')
+}
+
+/// What Fetch learnt about a Job's video, and where it saved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoInfo {
+    /// The TikTok video ID.
+    pub video_id: String,
+    /// The TikTok account that posted it.
+    pub author: String,
+    /// The full Description, hashtags included. Transforms may change it.
+    pub description: String,
+    pub duration: Duration,
+    pub width: u32,
+    pub height: u32,
+    /// The size of the video file, in bytes.
+    pub size: u64,
+    pub language: Language,
+    /// The video file in the Library. Transforms may replace it.
+    pub file: PathBuf,
+    /// A still frame from the video, for the preview, if one was made.
+    pub poster: Option<PathBuf>,
+}
+
+impl VideoInfo {
+    /// Width divided by height; 9:16 is 0.5625.
+    pub fn aspect_ratio(&self) -> f64 {
+        if self.height == 0 {
+            return 0.0;
+        }
+        f64::from(self.width) / f64::from(self.height)
+    }
 }
 
 /// One TikTok video's trip from a pasted link to a published Reel or Page Video.
@@ -31,4 +119,26 @@ pub struct Job {
     pub source_url: String,
     pub stage: Stage,
     pub status: JobStatus,
+    /// Set once Fetch has finished.
+    pub info: Option<VideoInfo>,
+    /// Why the Job's Stage failed, when its status is Failed.
+    pub failure: Option<Failure>,
+    /// Download progress while Fetch is running. Never saved.
+    pub download: Option<FetchProgress>,
+}
+
+impl Job {
+    /// A new Job, waiting to be fetched.
+    pub fn new(id: JobId, video: VideoRef, source_url: impl Into<String>) -> Self {
+        Self {
+            id,
+            video,
+            source_url: source_url.into(),
+            stage: Stage::Fetch,
+            status: JobStatus::Waiting,
+            info: None,
+            failure: None,
+            download: None,
+        }
+    }
 }

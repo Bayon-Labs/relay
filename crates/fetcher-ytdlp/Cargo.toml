@@ -1,6 +1,6 @@
 [package]
 name = "vidpipe-fetcher-ytdlp"
-description = "yt-dlp/ffmpeg adapter for the vidpipe core: the tools manager that installs and updates them."
+description = "yt-dlp/ffmpeg adapter for the vidpipe core: the Fetcher, and the tools manager that installs and updates them."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

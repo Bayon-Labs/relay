@@ -1,13 +1,16 @@
 //! In-memory fakes of the core's ports, for tests.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::{
-    Download, FacebookAccount, FacebookApp, FacebookRecord, InstalledTool, Job, ListedPage,
-    LoginRequest, PageId, PageToken, Publisher, PublisherError, PublisherErrorKind, SecretKey,
-    Secrets, SecretsError, Store, StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager,
-    UserToken,
+    Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchProgress,
+    FetchedVideo, Fetcher, InstalledTool, Job, ListedPage, LoginRequest, PageId, PageToken,
+    Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError, Store,
+    StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager, Transform, TransformError,
+    TransformInput, TransformOutput, TransformProgress, UserToken,
 };
 
 /// A [`Store`] that keeps the Queue in memory.
@@ -71,6 +74,21 @@ impl Store for InMemoryStore {
             return Err(StoreError::new(details.clone()));
         }
         state.facebook = record.clone();
+        Ok(())
+    }
+
+    fn update_job(&mut self, job: &Job) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        let Some(saved) = state.queue.iter_mut().find(|j| j.id == job.id) else {
+            return Err(StoreError::new(format!("no job {:?}", job.id)));
+        };
+        *saved = Job {
+            download: None,
+            ..job.clone()
+        };
         Ok(())
     }
 }
@@ -383,5 +401,130 @@ impl ToolsManager for FakeToolsManager {
         state.installed.insert(tool, installed.clone());
         state.installs.push((tool, release.to_owned()));
         Ok(installed)
+    }
+}
+
+impl InMemoryStore {
+    /// The saved Queue, as a relaunch would load it.
+    pub fn saved_queue(&self) -> Vec<Job> {
+        self.state.lock().unwrap().queue.clone()
+    }
+}
+
+/// A [`Fetcher`] that downloads nothing. Each link answers with what was set
+/// with [`succeed`](Self::succeed) or [`fail`](Self::fail); any other link
+/// fails. A fetch reports two downloads (50 of 100 bytes at 25 bytes/s, then
+/// 100 of 100 at 50 bytes/s) before it answers. Clones share the same state.
+#[derive(Debug, Default, Clone)]
+pub struct FakeFetcher {
+    state: Arc<Mutex<FetcherState>>,
+}
+
+#[derive(Debug, Default)]
+struct FetcherState {
+    answers: HashMap<String, Result<FetchedVideo, FetchError>>,
+    fetched: Vec<String>,
+}
+
+impl FakeFetcher {
+    pub fn succeed(&self, url: &str, video: FetchedVideo) {
+        self.state
+            .lock()
+            .unwrap()
+            .answers
+            .insert(url.to_owned(), Ok(video));
+    }
+
+    pub fn fail(&self, url: &str, details: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .answers
+            .insert(url.to_owned(), Err(FetchError::new(details)));
+    }
+
+    /// Every link fetched so far, in order.
+    pub fn fetched(&self) -> Vec<String> {
+        self.state.lock().unwrap().fetched.clone()
+    }
+
+    /// A video as Fetch might find it, with the given ID and Description.
+    pub fn video(video_id: &str, description: &str) -> FetchedVideo {
+        FetchedVideo {
+            video_id: video_id.to_owned(),
+            author: "owner".to_owned(),
+            description: description.to_owned(),
+            title: description.chars().take(20).collect(),
+            duration: Duration::from_secs(42),
+            width: 1080,
+            height: 1920,
+            size: 1_000_000,
+            file: PathBuf::from(format!("/library/{video_id}.mp4")),
+            poster: Some(PathBuf::from(format!("/library/{video_id}.jpg"))),
+        }
+    }
+}
+
+impl Fetcher for FakeFetcher {
+    fn fetch(
+        &mut self,
+        url: &str,
+        progress: &mut dyn FnMut(FetchProgress),
+    ) -> Result<FetchedVideo, FetchError> {
+        let answer = {
+            let mut state = self.state.lock().unwrap();
+            state.fetched.push(url.to_owned());
+            state.answers.get(url).cloned()
+        };
+        for (received, speed) in [(50, 25), (100, 50)] {
+            progress(FetchProgress {
+                received,
+                total: Some(100),
+                bytes_per_second: Some(speed),
+            });
+        }
+        answer.unwrap_or_else(|| Err(FetchError::new(format!("no answer for {url}"))))
+    }
+}
+
+/// A [`Transform`] that appends its name to the Description, or fails once
+/// told to with [`fail_with`](Self::fail_with). Clones share the same state.
+#[derive(Debug, Clone)]
+pub struct FakeTransform {
+    name: String,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl FakeTransform {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            error: Arc::default(),
+        }
+    }
+
+    pub fn fail_with(&self, details: &str) {
+        *self.error.lock().unwrap() = Some(details.to_owned());
+    }
+}
+
+impl Transform for FakeTransform {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn run(
+        &mut self,
+        input: &TransformInput,
+        progress: &mut dyn FnMut(TransformProgress),
+    ) -> Result<TransformOutput, TransformError> {
+        progress(TransformProgress { percent: Some(50) });
+        if let Some(details) = self.error.lock().unwrap().clone() {
+            return Err(TransformError::new(details));
+        }
+        Ok(TransformOutput {
+            file: None,
+            description: Some(format!("{} [{}]", input.description, self.name)),
+        })
     }
 }

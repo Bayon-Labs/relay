@@ -1,0 +1,12 @@
+[generic] Extracting URL: http://127.0.0.1:8765/v.mp4
+[generic] v: Downloading webpage
+[info] v: Downloading 1 format(s): mp4
+[download] Destination: /Library/vidpipe/6718335390845095173.mp4
+vidpipe-progress 1024 3000000 NA NA
+vidpipe-progress 3072 3000000 NA NA
+vidpipe-progress 7168 3000000 NA NA
+vidpipe-progress 15360 3000000 NA 13059904.609770931
+vidpipe-progress 31744 3000000 NA 21887881.995068222
+vidpipe-progress 64512 3000000 NA 38533600.063799486
+vidpipe-progress 130048 3000000 NA 59717631.55156558
+vidpipe-progress 261120 3000000 NA 96096925.54882865

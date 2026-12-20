@@ -8,6 +8,7 @@
 mod facebook;
 mod failure;
 pub mod fakes;
+mod fetch;
 mod job;
 mod link;
 mod notice;
@@ -16,12 +17,17 @@ mod publisher;
 mod secrets;
 mod store;
 mod tools;
+mod transform;
 
 pub use facebook::{
     FacebookAccount, FacebookModel, FacebookRecord, Page, PageAvailability, PageId,
 };
 pub use failure::Failure;
-pub use job::{Job, JobId, JobStatus, Stage, VideoRef};
+pub use fetch::{
+    FetchError, FetchProgress, FetchReport, FetchRequest, FetchStep, FetchedVideo, Fetcher,
+    run_fetch,
+};
+pub use job::{Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
 pub use notice::Notice;
 pub use pipeline::{Command, Event, Pipeline, ReadModel};
 pub use publisher::{
@@ -33,4 +39,8 @@ pub use store::{Store, StoreError};
 pub use tools::{
     Download, FailedStep, InstalledTool, Tool, ToolActivity, ToolStatus, ToolsError,
     ToolsErrorKind, ToolsManager, ToolsReport, ToolsRun, ToolsStatus, run_tools,
+};
+pub use transform::{
+    Transform, TransformError, TransformInput, TransformOutput, TransformProgress, TransformReport,
+    TransformRequest, TransformStep, run_transform,
 };
