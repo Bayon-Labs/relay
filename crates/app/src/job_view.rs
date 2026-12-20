@@ -15,10 +15,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::date_picker::{DatePicker, DatePickerState};
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::progress::Progress;
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex, v_flex,
-};
+use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{
     Command, DisplayStatus, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus,
     PageAvailability, PostType, PublishRequest, Publisher, ReadModel, ScheduleWindow, Stage,
@@ -27,6 +24,8 @@ use vidpipe_core::{
 
 use vidpipe_fetcher_ytdlp::fetch::FetchStopper;
 
+use crate::theme::{CONTROL_RADIUS, Palette};
+use crate::ui;
 use crate::workspace::{Workspace, first_offer, local_time};
 
 /// Makes a fetcher that saves into a given Library folder.
@@ -233,18 +232,19 @@ pub fn render_job_progress(job: &Job, now: SystemTime, cx: &Context<Workspace>) 
         label.push_str(&format!(" · {}/s", human_bytes(speed)));
     }
     v_flex()
-        .gap_1()
+        .gap_2()
         .child(
             div()
                 .text_xs()
                 .text_color(cx.theme().foreground)
                 .child(label),
         )
-        .child(
-            Progress::new("job-progress")
-                .loading(percent.is_none())
-                .value(percent.unwrap_or(0) as f32),
-        )
+        .child(match percent {
+            Some(percent) => ui::meter(percent as f32 / 100.0, Palette::white()).into_any_element(),
+            None => Progress::new("job-progress")
+                .loading(true)
+                .into_any_element(),
+        })
         .into_any_element()
 }
 
@@ -255,7 +255,7 @@ fn render_job_actions(job: &Job, cx: &Context<Workspace>) -> AnyElement {
     let waiting = job.status == JobStatus::Waiting;
     let publishing = job.stage == Stage::Publish && job.status == JobStatus::Running;
     let button = |name: &'static str, label: &'static str, command: Command| {
-        Button::new(name).small().label(label).on_click(
+        Button::new(name).xsmall().outline().label(label).on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| this.send(command.clone(), cx)),
         )
     };
@@ -281,11 +281,7 @@ fn render_job_actions(job: &Job, cx: &Context<Workspace>) -> AnyElement {
         .when(job.status == JobStatus::Cancelled, |this| {
             this.child(button("retry-cancelled", "Retry", Command::RetryJob(id)))
         })
-        .child(
-            button("remove-job", "Remove", Command::RemoveJob(id))
-                .danger()
-                .disabled(publishing),
-        )
+        .child(button("remove-job", "Remove", Command::RemoveJob(id)).disabled(publishing))
         .into_any_element()
 }
 
@@ -302,40 +298,46 @@ pub fn render_job_details(
         .id("job-details")
         .size_full()
         .overflow_y_scroll()
-        .gap_2()
-        .child(div().text_sm().font_semibold().child(video_label(job)))
+        .gap_3()
         .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(stage_and_status(job, now)),
+            v_flex()
+                .gap_1()
+                .child(h_flex().child(ui::tag(stage_and_status(job, now), Palette::light_grey())))
+                .child(
+                    ui::label(job.source_url.clone())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
+                ),
         );
     if let Some(failure) = &job.failure {
         let id = job.id;
-        details =
-            details.child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(cx.theme().danger)
-                            .child(failure.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .child(format!("{} {}.", failure.cause, failure.action)),
-                    )
-                    .child(
-                        h_flex().child(Button::new("retry-job").label("Retry").on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+        details = details.child(
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded(CONTROL_RADIUS)
+                .border_1()
+                .border_color(Palette::bad().opacity(0.45))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(Palette::bad())
+                        .child(failure.title.clone()),
+                )
+                .child(ui::label(format!("{} {}.", failure.cause, failure.action)))
+                .child(
+                    h_flex().child(
+                        Button::new("retry-job")
+                            .xsmall()
+                            .outline()
+                            .label("Retry")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.send(Command::RetryJob(id), cx)
-                            }),
-                        )),
+                            })),
                     ),
-            );
+                ),
+        );
     }
     details = details.child(render_job_actions(job, cx));
     if let Some(author) = model.other_author(job) {
@@ -362,24 +364,27 @@ pub fn render_job_details(
         .justify_center()
         .id("preview")
         .w_full()
-        .h(px(240.))
+        .h(px(200.))
         .flex_none()
-        .rounded_md()
+        .rounded(CONTROL_RADIUS)
+        .border_1()
+        .border_color(Palette::border())
         .overflow_hidden()
-        .bg(gpui::black())
+        .bg(Palette::canvas())
         .cursor_pointer()
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&file)))
         .when_some(info.poster.clone(), |this, poster| {
             this.child(
                 img(poster)
-                    .h(px(240.))
-                    .w(px(240. * poster_ratio))
+                    .h(px(200.))
+                    .w(px(200. * poster_ratio))
                     .object_fit(ObjectFit::Contain),
             )
         });
     let file = info.file.clone();
     let play = Button::new("play-preview")
-        .primary()
+        .small()
+        .outline()
         .icon(IconName::Play)
         .label("Play preview")
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&file)));
@@ -404,8 +409,10 @@ pub fn render_job_details(
         None => div()
             .text_sm()
             .p_2()
-            .rounded_md()
-            .bg(cx.theme().muted)
+            .rounded(CONTROL_RADIUS)
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::raised())
             .child(info.description.clone())
             .into_any_element(),
     };
@@ -418,22 +425,20 @@ pub fn render_job_details(
                 v_flex()
                     .gap_1()
                     .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(if job.is_scheduled(now) {
-                                format!(
-                                    "Scheduled on {page} as a {} for {}",
-                                    post.post_type.name(),
-                                    local_time(post.published_at)
-                                )
-                            } else {
-                                format!("Published to {page} as a {}", post.post_type.name())
-                            }),
-                    )
+                    .rounded(CONTROL_RADIUS)
+                    .border_1()
+                    .border_color(Palette::good().opacity(0.45))
+                    .child(div().text_sm().text_color(Palette::good()).child(
+                        if job.is_scheduled(now) {
+                            format!(
+                                "Scheduled on {page} as a {} for {}",
+                                post.post_type.name(),
+                                local_time(post.published_at)
+                            )
+                        } else {
+                            format!("Published to {page} as a {}", post.post_type.name())
+                        },
+                    ))
                     .child(
                         div()
                             .text_xs()
@@ -443,6 +448,8 @@ pub fn render_job_details(
                     .child(
                         h_flex().child(
                             Button::new("open-post")
+                                .xsmall()
+                                .outline()
                                 .icon(IconName::ExternalLink)
                                 .label("Open post")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -454,21 +461,16 @@ pub fn render_job_details(
         })
         .child(preview)
         .child(h_flex().child(play))
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
-                .child("Description"),
-        )
+        .child(ui::field_label("Description"))
         .child(description_view)
-        .children(facts.map(|(label, value)| {
-            h_flex()
-                .justify_between()
-                .text_xs()
-                .child(div().text_color(cx.theme().muted_foreground).child(label))
-                .child(value)
-        }))
+        .child(
+            v_flex()
+                .gap_1()
+                .pt_1()
+                .border_t_1()
+                .border_color(Palette::border())
+                .children(facts.map(|(label, value)| ui::fact(label, value))),
+        )
         .into_any_element()
 }
 
@@ -498,11 +500,11 @@ pub fn render_publish_controls(
             } else {
                 page.name.clone()
             };
-            Button::new(("page", index))
-                .label(label)
-                .selected(target.as_ref() == Some(&page.id))
-                .disabled(page.availability != PageAvailability::Available)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if page.availability != PageAvailability::Available {
+                return ui::segment_disabled(("page", index), label);
+            }
+            ui::segment(("page", index), label, target.as_ref() == Some(&page.id)).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.send(
                         Command::ChoosePage {
                             job: id,
@@ -510,7 +512,8 @@ pub fn render_publish_controls(
                         },
                         cx,
                     )
-                }))
+                }),
+            )
         });
     let no_pages = model.facebook.pages.is_empty();
     let duplicate = model.duplicate_of(job);
@@ -530,18 +533,7 @@ pub fn render_publish_controls(
         );
     v_flex()
         .gap_1()
-        .child(
-            h_flex()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Page"),
-                )
-                .child(publish),
-        )
+        .child(ui::field_label("Page"))
         .when(no_pages, |this| {
             this.child(
                 div()
@@ -549,30 +541,24 @@ pub fn render_publish_controls(
                     .child("Connect Facebook in Settings to choose a Page."),
             )
         })
-        .child(h_flex().flex_wrap().gap_1().children(pages))
+        .child(ui::segmented().children(pages))
         .child(render_when(job, range, picker, cx))
         .when_some(plan, |this, plan| {
             this.child(
                 v_flex()
                     .gap_0p5()
                     .pt_1()
+                    .child(ui::field_label("Post as"))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Post as"),
-                    )
-                    .child(div().text_sm().child(plan.post_type.name()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(plan.reason),
+                        h_flex()
+                            .gap_2()
+                            .child(ui::tag(plan.post_type.name(), Palette::white()))
+                            .child(ui::label(plan.reason)),
                     ),
             )
         })
         .children(duplicate.map(|earlier| render_duplicate_warning(id, earlier, busy, cx)))
+        .child(h_flex().pt_2().child(publish.w_full()))
         .into_any_element()
 }
 
@@ -585,36 +571,25 @@ fn render_when(
 ) -> AnyElement {
     let id = job.id;
     let scheduled = job.publish_at.is_some();
-    let now = Button::new("publish-now")
-        .small()
-        .label("Publish now")
-        .selected(!scheduled)
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+    let now = ui::segment("publish-now", "Publish now", !scheduled).on_click(cx.listener(
+        move |this, _: &ClickEvent, _, cx| {
             this.send(Command::SetPublishTime { job: id, at: None }, cx)
-        }));
-    let later = Button::new("schedule")
-        .small()
-        .icon(IconName::Calendar)
-        .label("Schedule")
-        .selected(scheduled)
-        .disabled(range.is_none())
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            if let Some(range) = range {
+        },
+    ));
+    let later = match range {
+        None => ui::segment_disabled("schedule", "Schedule"),
+        Some(range) => ui::segment("schedule", "Schedule", scheduled).on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
                 let at = Some(first_offer(&range));
                 this.send(Command::SetPublishTime { job: id, at }, cx)
-            }
-        }));
+            },
+        )),
+    };
     v_flex()
         .gap_1()
         .pt_1()
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
-                .child("When"),
-        )
-        .child(h_flex().gap_1().child(now).child(later))
+        .child(ui::field_label("When"))
+        .child(ui::segmented().child(now).child(later))
         .when(scheduled, |this| {
             this.children(picker.map(|state| DatePicker::new(state).small()))
                 .children(range.map(|range| {
@@ -643,18 +618,24 @@ fn render_duplicate_warning(
         .items_start()
         .gap_1()
         .mt_1()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(cx.theme().warning.opacity(0.15))
-        .child(div().text_xs().child(format!(
-            "Already published to {} on {}. Publishing again makes a second post.",
-            earlier.page_name,
-            crate::workspace::local_time(earlier.post.published_at)
-        )))
+        .p_2()
+        .rounded(CONTROL_RADIUS)
+        .border_1()
+        .border_color(Palette::warning().opacity(0.5))
+        .child(
+            div()
+                .text_xs()
+                .text_color(Palette::warning())
+                .child(format!(
+                    "Already published to {} on {}. Publishing again makes a second post.",
+                    earlier.page_name,
+                    crate::workspace::local_time(earlier.post.published_at)
+                )),
+        )
         .child(
             Button::new("post-anyway")
-                .warning()
+                .xsmall()
+                .outline()
                 .label("Post anyway")
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

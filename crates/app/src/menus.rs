@@ -44,14 +44,14 @@ pub fn install(cx: &mut App) {
     ]);
 
     cx.set_menus([
-        Menu::new("vidpipe").items([
+        Menu::new("Relay").items([
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Hide vidpipe", Hide),
+            MenuItem::action("Hide Relay", Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit vidpipe", Quit),
+            MenuItem::action("Quit Relay", Quit),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),

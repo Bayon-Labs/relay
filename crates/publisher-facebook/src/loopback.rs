@@ -146,10 +146,10 @@ fn answer(mut stream: TcpStream) -> Option<String> {
     let (status, body) = if is_callback {
         (
             "200 OK",
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>vidpipe</title></head>\
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Relay</title></head>\
              <body style=\"font-family: -apple-system, sans-serif; margin: 4em; text-align: center\">\
              <h2>Facebook login received</h2>\
-             <p>You can close this tab and go back to vidpipe.</p></body></html>",
+             <p>You can close this tab and go back to Relay.</p></body></html>",
         )
     } else {
         ("404 Not Found", "Not found")

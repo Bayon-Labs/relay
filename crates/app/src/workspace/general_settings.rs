@@ -7,13 +7,14 @@ use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
     Styled as _, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::input::{Input, InputState};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use vidpipe_core::{Command, Settings};
 
 use super::Workspace;
+use crate::ui;
 
 /// The Channel handle field.
 pub struct GeneralSettings {
@@ -64,13 +65,12 @@ impl Workspace {
         let shortcuts = SHORTCUTS.iter().map(|(keys, what)| {
             h_flex()
                 .gap_3()
-                .child(div().w(px(56.)).text_sm().font_semibold().child(*keys))
-                .child(div().text_sm().child(*what))
+                .py_0p5()
+                .child(h_flex().w(px(56.)).child(ui::key_hint(*keys)))
+                .child(div().text_xs().child(*what))
         });
         v_flex()
             .gap_4()
-            .max_w(px(560.))
-            .child(div().text_lg().font_semibold().child("General"))
             .child(
                 v_flex()
                     .gap_2()
@@ -85,7 +85,7 @@ impl Workspace {
                             )
                             .child(
                                 Button::new("save-channel")
-                                    .primary()
+                                    .outline()
                                     .label("Save")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let handle = channel_state.read(cx).value().to_string();
@@ -111,7 +111,7 @@ impl Workspace {
                     )
                     .child(div().text_xs().text_color(muted).child(
                         "macOS asks for permission the first time. If you said no, turn \
-                         vidpipe on in System Settings > Notifications.",
+                         Relay on in System Settings > Notifications.",
                     )),
             )
             .child(
@@ -124,10 +124,6 @@ impl Workspace {
     }
 }
 
-fn heading(text: &'static str, cx: &Context<Workspace>) -> gpui::Div {
-    div()
-        .text_xs()
-        .font_semibold()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
+fn heading(text: &'static str, _: &Context<Workspace>) -> gpui::Div {
+    ui::field_label(text)
 }

@@ -16,7 +16,7 @@ pub fn setup_steps() -> Vec<String> {
          your Pages, and click Create App."
             .to_owned(),
         "Choose the use case for managing everything on your Page (Pages API), give the app a \
-         name such as \"vidpipe\", and create it. Leave the app in Development mode: you are its \
+         name such as \"Relay\", and create it. Leave the app in Development mode: you are its \
          admin, so it needs no App Review."
             .to_owned(),
         format!(
@@ -24,7 +24,7 @@ pub fn setup_steps() -> Vec<String> {
             PERMISSIONS.join(", ")
         ),
         format!(
-            "Add the Facebook Login product. vidpipe's login returns to {REDIRECT_URI}. \
+            "Add the Facebook Login product. Relay's login returns to {REDIRECT_URI}. \
              Facebook allows localhost redirects on its own while the app is in Development \
              mode; if Facebook Login > Settings > Valid OAuth Redirect URIs accepts it, add it \
              there too and save."
@@ -33,7 +33,7 @@ pub fn setup_steps() -> Vec<String> {
          below and click Save. They're kept in your macOS Keychain."
             .to_owned(),
         "Click Connect Facebook, log in in your browser, and allow every permission and Page \
-         vidpipe asks for."
+         Relay asks for."
             .to_owned(),
     ]
 }

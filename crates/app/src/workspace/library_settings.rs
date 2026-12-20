@@ -4,15 +4,18 @@
 //! It renders the core's Library read model and sends Library commands. The
 //! one thing it does itself is the system folder picker.
 
+use gpui::StatefulInteractiveElement as _;
 use gpui::{
     AnyElement, ClickEvent, Context, IntoElement, ParentElement as _, PathPromptOptions,
-    Styled as _, div, prelude::FluentBuilder as _, px, relative,
+    Styled as _, div, prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{CleanupPlan, Command, LIBRARY_CAPS, LibraryModel, human_size};
 
 use super::Workspace;
+use crate::theme::Palette;
+use crate::ui;
 
 /// Where a Library control is, to keep element IDs apart.
 const SETTINGS: usize = 0;
@@ -44,33 +47,21 @@ impl Workspace {
 
 pub fn render_library_settings(library: &LibraryModel, cx: &Context<Workspace>) -> AnyElement {
     let caps = LIBRARY_CAPS.iter().map(|&cap| {
-        let button = Button::new(("library-cap", cap)).label(human_size(cap));
-        let button = if library.cap == cap {
-            button.primary()
-        } else {
-            button
-        };
-        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.send(Command::SetLibraryCap { bytes: cap }, cx)
-        }))
+        ui::segment(("library-cap", cap), human_size(cap), library.cap == cap).on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.send(Command::SetLibraryCap { bytes: cap }, cx)
+            }),
+        )
     });
     v_flex()
         .gap_2()
-        .max_w(px(560.))
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .text_color(cx.theme().foreground)
-                .child("Library"),
-        )
         .child(
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(
                     "Downloaded videos are kept here after publishing. When the Library \
-                     goes over its size cap, vidpipe offers to delete the oldest published \
+                     goes over its size cap, Relay offers to delete the oldest published \
                      videos. Videos that aren't published yet are never deleted.",
                 ),
         )
@@ -82,20 +73,22 @@ pub fn render_library_settings(library: &LibraryModel, cx: &Context<Workspace>) 
                     div()
                         .text_sm()
                         .min_w_0()
+                        .text_color(Palette::white())
                         .child(library.folder.display().to_string()),
                 )
-                .child(Button::new("choose-library").label("Change…").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.choose_library_folder(cx)),
-                )),
+                .child(
+                    Button::new("choose-library")
+                        .small()
+                        .outline()
+                        .label("Change…")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.choose_library_folder(cx)
+                        })),
+                ),
         )
         .child(render_usage(library, cx))
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Size cap"),
-        )
-        .child(h_flex().gap_1().children(caps))
+        .child(ui::field_label("Size cap"))
+        .child(ui::segmented().children(caps))
         .when(library.over_cap() && library.cleanup.is_none(), |this| {
             this.child(h_flex().child(clean_up_button(SETTINGS, cx)))
         })
@@ -121,9 +114,9 @@ fn render_usage(library: &LibraryModel, cx: &Context<Workspace>) -> AnyElement {
         (usage as f32 / library.cap as f32).min(1.0)
     };
     let color = if over {
-        cx.theme().danger
+        Palette::bad()
     } else {
-        cx.theme().primary
+        Palette::white()
     };
     v_flex()
         .gap_1()
@@ -137,14 +130,7 @@ fn render_usage(library: &LibraryModel, cx: &Context<Workspace>) -> AnyElement {
                     human_size(library.cap)
                 )),
         )
-        .child(
-            div()
-                .h(px(6.))
-                .w_full()
-                .rounded_full()
-                .bg(cx.theme().muted)
-                .child(div().h_full().w(relative(fill)).rounded_full().bg(color)),
-        )
+        .child(ui::meter(fill, color))
         .into_any_element()
 }
 
@@ -156,46 +142,35 @@ pub fn render_library_banner(
     if !library.over_cap() && library.cleanup.is_none() {
         return None;
     }
-    let body = match &library.cleanup {
-        Some(plan) => render_confirmation(plan, BANNER, cx),
-        None => h_flex()
-            .justify_between()
-            .gap_3()
+    Some(match &library.cleanup {
+        Some(plan) => ui::card()
+            .flex_none()
+            .border_color(Palette::warning().opacity(0.45))
             .child(
-                v_flex()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(cx.theme().warning)
-                            .child("The Library is over its size cap"),
-                    )
-                    .child(div().text_xs().child(format!(
-                        "It uses {} of its {} cap. Clean up the oldest published videos, \
-                         or raise the cap in Settings.",
-                        human_size(library.usage.unwrap_or_default()),
-                        human_size(library.cap)
-                    ))),
+                div()
+                    .px_3()
+                    .py_2()
+                    .child(render_confirmation(plan, BANNER, cx)),
             )
-            .child(clean_up_button(BANNER, cx))
             .into_any_element(),
-    };
-    Some(
-        div()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(cx.theme().warning)
-            .bg(cx.theme().warning.opacity(0.12))
-            .child(body)
-            .into_any_element(),
-    )
+        None => super::banner_card(
+            Palette::warning(),
+            "The Library is over its size cap",
+            format!(
+                "It uses {} of its {} cap. Clean up the oldest published videos, \
+                 or raise the cap in Settings.",
+                human_size(library.usage.unwrap_or_default()),
+                human_size(library.cap)
+            ),
+            Some(clean_up_button(BANNER, cx).into_any_element()),
+        ),
+    })
 }
 
 fn clean_up_button(place: usize, cx: &Context<Workspace>) -> Button {
     Button::new(("clean-up-library", place))
-        .warning()
+        .small()
+        .outline()
         .label("Clean up…")
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send(Command::CleanUpLibrary, cx)))
 }
@@ -214,11 +189,11 @@ fn render_confirmation(plan: &CleanupPlan, place: usize, cx: &Context<Workspace>
                 .min_w_0()
                 .child(
                     div()
-                        .text_sm()
-                        .font_semibold()
+                        .text_size(crate::theme::TITLE_SIZE)
+                        .text_color(Palette::warning())
                         .child(format!("Delete the oldest {jobs}?")),
                 )
-                .child(div().text_xs().child(format!(
+                .child(ui::label(format!(
                     "This frees {}. They stay on Facebook and in History; only the \
                      downloaded files are deleted. Unpublished videos are kept.",
                     human_size(plan.bytes())
@@ -229,6 +204,8 @@ fn render_confirmation(plan: &CleanupPlan, place: usize, cx: &Context<Workspace>
                 .gap_1()
                 .child(
                     Button::new(("cancel-cleanup", place))
+                        .small()
+                        .outline()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.send(Command::CancelCleanup, cx)
@@ -236,6 +213,7 @@ fn render_confirmation(plan: &CleanupPlan, place: usize, cx: &Context<Workspace>
                 )
                 .child(
                     Button::new(("confirm-cleanup", place))
+                        .small()
                         .danger()
                         .label("Delete")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

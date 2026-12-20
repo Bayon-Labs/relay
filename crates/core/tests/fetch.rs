@@ -542,7 +542,7 @@ fn each_fetch_failure_category_has_its_own_title_cause_and_action() {
         ),
         (
             FetchErrorKind::UnsupportedLink,
-            "vidpipe can't download this link",
+            "Relay can't download this link",
             "It doesn't lead to a single TikTok video. It may be a profile, a sound or a photo post.",
             "Paste a link to a TikTok video instead",
         ),

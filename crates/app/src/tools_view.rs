@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, IntoElement, ParentElement as _,
-    SharedString, Styled as _, div, prelude::FluentBuilder as _, px,
+    SharedString, Styled as _, div, prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::progress::Progress;
-use gpui_component::{ActiveTheme as _, Disableable as _, StyledExt as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{Command, ToolActivity, ToolStatus, ToolsRun, ToolsStatus, run_tools};
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 
@@ -71,27 +71,22 @@ pub fn render_tools_settings(status: &ToolsStatus, cx: &Context<Workspace>) -> A
         .gap_2()
         .child(
             div()
-                .text_sm()
-                .font_semibold()
-                .text_color(cx.theme().foreground)
-                .child("Tools"),
-        )
-        .child(
-            div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("vidpipe downloads and updates its own copies of these tools."),
+                .child("Relay downloads and updates its own copies of these tools."),
         )
         .children(status.tools.iter().map(|tool| render_tool_row(tool, cx)))
         .when_some(status.failure.as_ref(), |this, failure| {
             this.child(
                 v_flex()
-                    .max_w(px(560.))
                     .gap_1()
+                    .p_2()
+                    .rounded(crate::theme::CONTROL_RADIUS)
+                    .border_1()
+                    .border_color(cx.theme().danger.opacity(0.45))
                     .child(
                         div()
                             .text_sm()
-                            .font_semibold()
                             .text_color(cx.theme().danger)
                             .child(failure.title.clone()),
                     )
@@ -139,13 +134,17 @@ fn render_tool_row(tool: &ToolStatus, cx: &Context<Workspace>) -> AnyElement {
         _ => None,
     };
     h_flex()
-        .w(px(420.))
         .justify_between()
         .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(cx.theme().muted)
-        .child(div().text_sm().child(tool.tool.name()))
+        .py_1p5()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .text_sm()
+                .text_color(crate::theme::Palette::white())
+                .child(tool.tool.name()),
+        )
         .child(
             h_flex()
                 .gap_3()
@@ -157,13 +156,15 @@ fn render_tool_row(tool: &ToolStatus, cx: &Context<Workspace>) -> AnyElement {
                             .child(note),
                     )
                 })
-                .child(div().text_sm().child(version)),
+                .child(crate::ui::tag(version, crate::theme::Palette::light_grey())),
         )
         .into_any_element()
 }
 
 fn retry_button(cx: &Context<Workspace>) -> Button {
     Button::new("retry-tools")
+        .small()
+        .outline()
         .label("Retry")
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send(Command::RetryTools, cx)))
 }
@@ -214,11 +215,15 @@ pub fn render_tools_progress(status: &ToolsStatus, cx: &Context<Workspace>) -> O
                         None => format!("{label}…"),
                     }),
             )
-            .child(
-                Progress::new("tools-progress")
-                    .loading(percent.is_none())
-                    .value(percent.unwrap_or(0) as f32),
-            )
+            .child(match percent {
+                Some(percent) => {
+                    crate::ui::meter(percent as f32 / 100.0, crate::theme::Palette::white())
+                        .into_any_element()
+                }
+                None => Progress::new("tools-progress")
+                    .loading(true)
+                    .into_any_element(),
+            })
             .into_any_element(),
     )
 }

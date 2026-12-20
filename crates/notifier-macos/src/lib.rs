@@ -9,7 +9,7 @@
 use vidpipe_core::{Notification, Notifier};
 
 /// The app name whose bundle identifier notifications are sent as.
-pub const APP_NAME: &str = "vidpipe";
+pub const APP_NAME: &str = "Relay";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacNotifier;

@@ -8,14 +8,13 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::notification::Notification;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use vidpipe_core::{Command, Event, FacebookModel, Failure, Page, PageAvailability, PageId};
 use vidpipe_publisher_facebook::{
@@ -23,6 +22,8 @@ use vidpipe_publisher_facebook::{
 };
 
 use super::{Workspace, failure_line};
+use crate::theme::Palette;
+use crate::ui;
 
 /// How long to wait for the browser to come back from Facebook.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -170,7 +171,7 @@ impl Workspace {
         let steps = setup_steps()
             .into_iter()
             .enumerate()
-            .map(|(i, step)| div().text_sm().child(format!("{}. {step}", i + 1)));
+            .map(|(i, step)| div().text_xs().child(format!("{}. {step}", i + 1)));
 
         let app_status: SharedString = match &facebook.app_id {
             Some(id) => format!("Saved in your Keychain: App ID {id} and its App Secret.").into(),
@@ -196,6 +197,7 @@ impl Workspace {
                         Button::new("facebook-save-app")
                             .label("Save")
                             .small()
+                            .outline()
                             .on_click(cx.listener(Self::save_facebook_app)),
                     ),
             )
@@ -226,6 +228,7 @@ impl Workspace {
                     Button::new("facebook-refresh")
                         .label("Refresh Pages")
                         .small()
+                        .outline()
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.facebook(Command::RefreshPages, window, cx)
                         })),
@@ -234,7 +237,7 @@ impl Workspace {
                     Button::new("facebook-disconnect")
                         .label("Disconnect")
                         .small()
-                        .danger()
+                        .outline()
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.facebook(Command::DisconnectFacebook, window, cx)
                         })),
@@ -260,7 +263,7 @@ impl Workspace {
                 .text_color(muted)
                 .child(
                     "Facebook lists no Pages for this account. If you manage Pages, connect \
-                     again and allow every Page and permission vidpipe asks for.",
+                     again and allow every Page and permission Relay asks for.",
                 )
                 .into_any_element()
         } else {
@@ -279,20 +282,13 @@ impl Workspace {
         let mut setup = Some(
             v_flex()
                 .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .child("Set up your own Facebook app"),
-                )
+                .child(ui::field_label("Set up your own Facebook app"))
                 .children(steps),
         );
         v_flex()
             .child(
                 v_flex()
-                    .max_w(px(760.))
                     .gap_4()
-                    .child(heading("Facebook", cx))
                     // Setup comes first until Facebook is connected.
                     .when(!connected, |this| this.child(setup.take().unwrap()))
                     .child(app_form)
@@ -323,14 +319,12 @@ impl Workspace {
         let id = page.id.clone();
         let right: AnyElement = match page.availability {
             PageAvailability::Available if is_default => div()
-                .text_xs()
-                .font_semibold()
-                .child("Default Page")
+                .child(ui::tag("Default Page", Palette::white()))
                 .into_any_element(),
             PageAvailability::Available => {
                 Button::new(SharedString::from(format!("default-{}", page.id.0)))
                     .label("Make Default Page")
-                    .small()
+                    .xsmall()
                     .ghost()
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.facebook(Command::SetDefaultPage { page: id.clone() }, window, cx)
@@ -351,19 +345,20 @@ impl Workspace {
             .justify_between()
             .gap_2()
             .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(cx.theme().muted)
-            .child(div().text_sm().child(page.name.clone()))
+            .py_1p5()
+            .border_b_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(Palette::white())
+                    .child(page.name.clone()),
+            )
             .child(right)
             .into_any_element()
     }
 }
 
-fn heading(text: &'static str, cx: &Context<Workspace>) -> gpui::Div {
-    div()
-        .text_xs()
-        .font_semibold()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
+fn heading(text: &'static str, _: &Context<Workspace>) -> gpui::Div {
+    ui::field_label(text)
 }

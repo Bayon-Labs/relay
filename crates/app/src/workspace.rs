@@ -1,18 +1,15 @@
-//! The main window: a sidebar, a central workspace, a right-hand panel and a
-//! bottom panel, all fixed. It renders the core's read model and turns ⌘V into
-//! the add-links command.
+//! The main window: a top bar card (mark, link field, navigation, Facebook
+//! chip) over a grid of cards. It renders the core's read model and turns ⌘V,
+//! or Enter in the link field, into the add-links command.
 
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::{InputEvent, Paste, TextareaState};
+use gpui_component::input::{Input, InputEvent, InputState, Paste, TextareaState};
 use gpui_component::notification::Notification;
-use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
-};
+use gpui_component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use std::time::Duration;
 
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -31,7 +28,9 @@ use crate::menus::{
     CancelJob, Minimize, MoveJobDown, MoveJobUp, NextForReview, PreviousForReview, RemoveJob,
     WORKSPACE, Zoom,
 };
+use crate::theme::{GAP, Palette};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
+use crate::ui::{self, placeholder, titled_card};
 
 mod facebook_settings;
 mod general_settings;
@@ -71,15 +70,6 @@ impl Section {
             Section::Settings => "Settings",
         }
     }
-
-    fn icon(self) -> IconName {
-        match self {
-            Section::Queue => IconName::Inbox,
-            Section::History => IconName::GalleryVerticalEnd,
-            Section::Stats => IconName::ChartPie,
-            Section::Settings => IconName::Settings,
-        }
-    }
 }
 
 pub struct Workspace {
@@ -87,6 +77,9 @@ pub struct Workspace {
     pipeline: Result<Pipeline<SqliteStore>, Failure>,
     section: Section,
     focus_handle: FocusHandle,
+    /// The top bar's link field; Enter adds its links like ⌘V does.
+    links: Entity<InputState>,
+    _links_entered: Subscription,
     tools: ToolsWorker,
     facebook_settings: FacebookSettings,
     general_settings: GeneralSettings,
@@ -127,10 +120,25 @@ impl Workspace {
             .unwrap_or_default();
         let general_settings = GeneralSettings::new(&settings, window, cx);
         let history = HistoryView::new(window, cx);
+        let links = cx.new(|cx| InputState::new(window, cx).placeholder("Paste TikTok links…"));
+        let _links_entered = cx.subscribe_in(
+            &links,
+            window,
+            |this, links, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = links.read(cx).value().to_string();
+                    if this.add_links(text, window, cx) {
+                        links.update(cx, |links, cx| links.set_value("", window, cx));
+                    }
+                }
+            },
+        );
         let mut this = Self {
             pipeline,
             section: Section::Queue,
             focus_handle,
+            links,
+            _links_entered,
             tools: ToolsWorker::new(tools),
             facebook_settings,
             general_settings,
@@ -191,12 +199,18 @@ impl Workspace {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.add_links(text, window, cx);
+        }
+    }
+
+    /// Adds the TikTok links in `text` to the Queue. Says whether anything
+    /// was added, so the link field can clear.
+    fn add_links(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Ok(pipeline) = &mut self.pipeline else {
-            return;
+            return false;
         };
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
+        let mut added = false;
         for event in pipeline.execute(Command::AddLinks { text }) {
             match event {
                 Event::Notice(notice) => {
@@ -206,10 +220,12 @@ impl Workspace {
                     Notification::error(failure.cause.clone()).title(failure.title.clone()),
                     cx,
                 ),
+                Event::JobAdded(_) => added = true,
                 other => self.start_work(other, cx),
             }
         }
         cx.notify();
+        added
     }
 
     /// The Job the Queue shortcuts act on: the one in the Details panel.
@@ -242,71 +258,290 @@ impl Workspace {
         }
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = Section::ALL.map(|section| {
-            SidebarMenuItem::new(section.label())
-                .icon(section.icon())
-                .active(self.section == section)
+    /// The top bar card: mark and name, the link field, navigation and the
+    /// Facebook chip.
+    fn render_top_bar(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = Section::ALL.map(|section| {
+            let active = self.section == section;
+            div()
+                .id(("nav", section as usize))
+                .px_3()
+                .py_1()
+                .text_sm()
+                .rounded(crate::theme::CONTROL_RADIUS)
+                .border_1()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.border_color(Palette::white())
+                        .text_color(Palette::white())
+                })
+                .when(!active, |this| {
+                    this.border_color(gpui::transparent_black())
+                        .text_color(Palette::muted())
+                        .hover(|s| s.text_color(Palette::text()))
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.section = section;
                     cx.notify();
                 }))
+                .child(section.label())
         });
-        Sidebar::new("sidebar")
-            .collapsible(false)
-            .w(px(200.))
-            .child(SidebarMenu::new().children(items))
-    }
-
-    fn render_center(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
-        let body =
-            match (self.section, model) {
-                (Section::Queue, Some(model)) if !model.queue.is_empty() => {
-                    let shown = self.shown_job(model).map(|j| j.id);
-                    let now = self.now();
-                    v_flex()
-                        .id("queue")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .gap_1()
-                        .children(model.queue.iter().enumerate().map(|(index, job)| {
-                            render_job(job, index, shown == Some(job.id), now, cx)
-                        }))
-                        .into_any_element()
-                }
-                (Section::History, Some(model)) => self.render_history(model, cx),
-                (Section::Stats, Some(model)) => self.render_stats(model, cx),
-                (Section::Queue, Some(_)) => placeholder("Press ⌘V to paste TikTok links.", cx),
-                (Section::Settings, Some(model)) => v_flex()
-                    .id("settings")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .gap_6()
-                    .child(self.render_general_settings(&model.settings, cx))
-                    .child(self.render_facebook_settings(&model.facebook, cx))
-                    .child(library_settings::render_library_settings(
-                        &model.library,
-                        cx,
-                    ))
-                    .child(render_tools_settings(&model.tools, cx))
-                    .into_any_element(),
-                (_, None) => placeholder("vidpipe couldn't start. See the log below.", cx),
-            };
-        let banners = match (self.section, model) {
-            (Section::Queue, Some(model)) => model.banners(),
-            _ => Vec::new(),
-        };
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .children(model.and_then(|m| library_settings::render_library_banner(&m.library, cx)))
-            .children(banners.iter().map(|b| render_banner(b, cx)))
-            .child(panel(self.section.label(), body, cx).flex_1())
+        let link_field = div().w(px(340.)).flex_none().child(
+            Input::new(&self.links)
+                .small()
+                .prefix(
+                    gpui_component::Icon::new(gpui_component::IconName::Plus)
+                        .text_color(Palette::muted()),
+                )
+                .suffix(ui::key_hint("⌘V")),
+        );
+        ui::card()
+            .flex_none()
+            .child(
+                h_flex()
+                    .h(px(52.))
+                    .px_3()
+                    .gap_4()
+                    .child(
+                        h_flex().flex_none().gap_2().child(ui::mark()).child(
+                            div()
+                                .text_size(px(16.))
+                                .text_color(Palette::white())
+                                .child(crate::theme::APP_NAME),
+                        ),
+                    )
+                    .child(link_field)
+                    .child(h_flex().gap_1().children(tabs))
+                    .child(div().flex_1())
+                    .child(self.render_account_chip(model, cx)),
+            )
             .into_any_element()
     }
 
-    /// The Job in the Details panel: the selected one, or the first at Review.
+    /// The connected Facebook account and Default Page, or Connect Facebook.
+    fn render_account_chip(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+        let facebook = model.map(|m| &m.facebook);
+        let Some((facebook, account)) = facebook.and_then(|f| Some((f, f.account.as_ref()?)))
+        else {
+            return Button::new("top-connect-facebook")
+                .small()
+                .outline()
+                .label("Connect Facebook")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.section = Section::Settings;
+                    cx.notify();
+                }))
+                .into_any_element();
+        };
+        let page = facebook
+            .default_page
+            .as_ref()
+            .and_then(|id| facebook.pages.iter().find(|p| &p.id == id))
+            .map_or_else(|| "No Default Page".to_owned(), |p| p.name.clone());
+        let initial = account
+            .name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        h_flex()
+            .id("account-chip")
+            .flex_none()
+            .gap_2()
+            .pl_1()
+            .pr_3()
+            .py_1()
+            .rounded(crate::theme::CONTROL_RADIUS)
+            .border_1()
+            .border_color(Palette::border())
+            .cursor_pointer()
+            .hover(|s| s.border_color(Palette::border_strong()))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.section = Section::Settings;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .bg(Palette::raised())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .text_sm()
+                    .text_color(Palette::white())
+                    .child(initial),
+            )
+            .child(
+                v_flex()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::white())
+                            .child(account.name.clone()),
+                    )
+                    .child(ui::label(page)),
+            )
+            .into_any_element()
+    }
+
+    /// The Queue card: one dense row per Job, with its status tag.
+    fn render_queue(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+        let body = match model {
+            Some(model) if !model.queue.is_empty() => {
+                let shown = self.shown_job(model).map(|j| j.id);
+                let now = self.now();
+                v_flex()
+                    .id("queue")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .children(
+                        model.queue.iter().enumerate().map(|(index, job)| {
+                            render_job(job, index, shown == Some(job.id), now, cx)
+                        }),
+                    )
+                    .into_any_element()
+            }
+            Some(_) => placeholder("Press ⌘V, or paste into the link field, to add TikTok links."),
+            None => placeholder("Relay couldn't start. See the log below."),
+        };
+        let count = model.map_or(0, |m| m.queue.len());
+        let review = model.map_or(0, |m| {
+            m.queue
+                .iter()
+                .filter(|j| j.status == JobStatus::ReadyForReview)
+                .count()
+        });
+        let right = h_flex()
+            .gap_2()
+            .child(ui::label(format!("{count} Jobs")))
+            .when(review > 0, |this| {
+                this.child(ui::tag(format!("{review} to review"), Palette::white()))
+            })
+            .into_any_element();
+        titled_card("Queue", Some(right), body)
+            .flex_1()
+            .into_any_element()
+    }
+
+    /// The Queue view: banners, the Queue and Log/Progress on the left;
+    /// Details and Post options on the right.
+    fn render_queue_view(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+        let banners = model.map(|m| m.banners()).unwrap_or_default();
+        let editor = self.description.as_ref().map(|(_, state, _)| state);
+        let shown = model.and_then(|m| Some((m, self.shown_job(m)?)));
+        let details = match shown {
+            Some((model, job)) => render_job_details(job, model, self.now(), editor, cx),
+            None => placeholder("Select a Job."),
+        };
+        let details_title = shown.map_or_else(|| "Details".into(), |(_, job)| video_label(job));
+        let post_options = match shown {
+            Some((model, job)) if job.reviewable() => {
+                let range = self
+                    .pipeline
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.schedule_window(job.id));
+                let picker = self.schedule.as_ref().map(|(_, state, _)| state);
+                render_publish_controls(job, model, range, picker, cx)
+            }
+            _ => placeholder("Page and schedule appear at Review."),
+        };
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .items_start()
+            .gap(GAP)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap(GAP)
+                    .children(
+                        model.and_then(|m| library_settings::render_library_banner(&m.library, cx)),
+                    )
+                    .children(banners.iter().map(|b| render_banner(b, cx)))
+                    .child(self.render_queue(model, cx))
+                    .child(self.render_bottom(cx)),
+            )
+            .child(
+                v_flex()
+                    .w(px(380.))
+                    .flex_none()
+                    .h_full()
+                    .gap(GAP)
+                    .child(
+                        titled_card(
+                            details_title,
+                            None,
+                            // Scrolls, so the Description editor stays
+                            // reachable when Post options grows.
+                            div()
+                                .id("details-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .child(details),
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        titled_card("Post options", None, post_options)
+                            .flex_none()
+                            .min_h(px(250.)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Every other view: one area of cards.
+    fn render_section(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(model) = model else {
+            return self.render_queue_view(None, cx);
+        };
+        match self.section {
+            Section::Queue => self.render_queue_view(Some(model), cx),
+            Section::History => self.render_history(model, cx),
+            Section::Stats => self.render_stats(model, cx),
+            Section::Settings => {
+                let general = self.render_general_settings(&model.settings, cx);
+                let facebook = self.render_facebook_settings(&model.facebook, cx);
+                let library = library_settings::render_library_settings(&model.library, cx);
+                let tools = render_tools_settings(&model.tools, cx);
+                div()
+                    .id("settings")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap(GAP)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(GAP)
+                                    .child(titled_card("General", None, general))
+                                    .child(titled_card("Library", None, library))
+                                    .child(titled_card("Tools", None, tools)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(GAP)
+                                    .child(titled_card("Facebook", None, facebook)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
     /// The time now by the core's clock.
     fn now(&self) -> std::time::SystemTime {
         self.pipeline
@@ -314,6 +549,7 @@ impl Workspace {
             .map_or_else(|_| std::time::SystemTime::now(), |p| p.now())
     }
 
+    /// The Job in the Details panel: the selected one, or the first at Review.
     fn shown_job<'a>(&self, model: &'a ReadModel) -> Option<&'a Job> {
         self.selected
             .and_then(|id| model.queue.iter().find(|j| j.id == id))
@@ -327,7 +563,7 @@ impl Workspace {
 
     fn render_progress(&self, cx: &Context<Self>) -> AnyElement {
         let Ok(pipeline) = &self.pipeline else {
-            return placeholder("Nothing running.", cx);
+            return placeholder("Nothing running.");
         };
         let model = pipeline.read_model();
         let tools = render_tools_progress(&model.tools, cx);
@@ -337,7 +573,7 @@ impl Workspace {
             .find(|j| j.status == JobStatus::Running)
             .map(|job| render_job_progress(job, pipeline.now(), cx));
         if tools.is_none() && job.is_none() {
-            return placeholder("Nothing running.", cx);
+            return placeholder("Nothing running.");
         }
         v_flex()
             .gap_2()
@@ -357,26 +593,47 @@ impl Workspace {
                 let notices = model
                     .notices
                     .iter()
-                    .map(|n| log_line(n.message(), cx).into_any_element());
+                    .map(|n| log_line(n.message()).into_any_element());
                 alerts.chain(notices).collect()
             }
             Err(failure) => vec![failure_line(failure, &self.shown_details, cx)],
         };
+        let count = lines.len();
         let log = if lines.is_empty() {
-            placeholder("No messages yet.", cx)
+            placeholder("No messages yet.")
         } else {
-            v_flex().gap_1().children(lines).into_any_element()
+            div()
+                .id("log-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(v_flex().gap_2().children(lines))
+                .into_any_element()
         };
         h_flex()
+            .flex_none()
             .h(px(180.))
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(panel("Log", log, cx).flex_1().min_w_0())
+            .gap(GAP)
             .child(
-                panel("Progress", self.render_progress(cx), cx)
+                titled_card(
+                    "Log",
+                    Some(
+                        ui::label(if count == 1 {
+                            "1 message".to_owned()
+                        } else {
+                            format!("{count} messages")
+                        })
+                        .into_any_element(),
+                    ),
+                    log,
+                )
+                .flex_1()
+                .h_full(),
+            )
+            .child(
+                titled_card("Progress", None, self.render_progress(cx))
                     .w(px(320.))
-                    .border_l_1()
-                    .border_color(cx.theme().border),
+                    .flex_none()
+                    .h_full(),
             )
             .into_any_element()
     }
@@ -430,26 +687,9 @@ impl Render for Workspace {
         self.sync_description_editor(window, cx);
         self.sync_schedule_picker(window, cx);
         let model = self.pipeline.as_ref().ok().map(|p| p.read_model());
-        let center = self.render_center(model, cx);
-        let editor = self.description.as_ref().map(|(_, state, _)| state);
-        let details = match model.and_then(|m| Some((m, self.shown_job(m)?))) {
-            Some((model, job)) => render_job_details(job, model, self.now(), editor, cx),
-            None => placeholder("Select a Job.", cx),
-        };
-        let post_options = match model.and_then(|m| Some((m, self.shown_job(m)?))) {
-            Some((model, job)) if job.reviewable() => {
-                let range = self
-                    .pipeline
-                    .as_ref()
-                    .ok()
-                    .and_then(|p| p.schedule_window(job.id));
-                let picker = self.schedule.as_ref().map(|(_, state, _)| state);
-                render_publish_controls(job, model, range, picker, cx)
-            }
-            _ => placeholder("Page and schedule appear at Review.", cx),
-        };
-        let bottom = self.render_bottom(cx);
-        h_flex()
+        let top = self.render_top_bar(model, cx);
+        let body = self.render_section(model, cx);
+        v_flex()
             .id("workspace")
             .key_context(WORKSPACE)
             .track_focus(&self.focus_handle)
@@ -473,73 +713,13 @@ impl Render for Workspace {
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .size_full()
-            .child(self.render_sidebar(cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(
-                        h_flex().flex_1().min_h_0().child(center).child(
-                            v_flex()
-                                .w(px(320.))
-                                .h_full()
-                                .border_l_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    panel(
-                                        "Details",
-                                        // Scrolls, so the Description editor stays
-                                        // reachable when Post options grows.
-                                        div()
-                                            .id("details-scroll")
-                                            .size_full()
-                                            .overflow_y_scroll()
-                                            .child(details)
-                                            .into_any_element(),
-                                        cx,
-                                    )
-                                    .flex_1(),
-                                )
-                                .child(
-                                    panel("Post options", post_options, cx)
-                                        .h_auto()
-                                        .min_h(px(250.))
-                                        .flex_none()
-                                        .border_t_1()
-                                        .border_color(cx.theme().border),
-                                ),
-                        ),
-                    )
-                    .child(bottom),
-            )
+            .bg(Palette::canvas())
+            .text_color(Palette::text())
+            .p(GAP)
+            .gap(GAP)
+            .child(top)
+            .child(body)
     }
-}
-
-fn panel(title: &'static str, body: AnyElement, cx: &Context<Workspace>) -> gpui::Div {
-    v_flex()
-        .min_h_0()
-        .h_full()
-        .child(
-            div()
-                .px_3()
-                .py_1()
-                .text_xs()
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(title),
-        )
-        .child(div().flex_1().min_h_0().p_3().overflow_hidden().child(body))
-}
-
-fn placeholder(text: &'static str, cx: &Context<Workspace>) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-        .into_any_element()
 }
 
 /// Checks the connection every few seconds until it's back, then tells the
@@ -571,16 +751,17 @@ fn retry_at(at: std::time::SystemTime, cx: &mut Context<Workspace>) {
     .detach();
 }
 
-/// A banner across the top of the Queue for every Job that failed one way,
-/// with its primary action.
+/// A banner card above the Queue for every Job that failed one way, with
+/// its primary action.
 fn render_banner(banner: &Banner, cx: &Context<Workspace>) -> AnyElement {
     let id = banner.jobs[0].0;
     let action = banner.action;
     let button = action.label().map(|label| {
         let jobs = banner.jobs.clone();
         Button::new(("banner-action", id))
+            .small()
+            .outline()
             .label(label)
-            .when(action != BannerAction::Retry, |b| b.danger())
             .on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| match action {
                     BannerAction::None => {}
@@ -601,30 +782,50 @@ fn render_banner(banner: &Banner, cx: &Context<Workspace>) -> AnyElement {
                 }),
             )
     });
-    h_flex()
-        .justify_between()
-        .gap_3()
-        .px_3()
-        .py_2()
-        .border_b_1()
-        .border_color(cx.theme().danger)
-        .bg(cx.theme().danger.opacity(0.12))
+    banner_card(
+        Palette::bad(),
+        banner.title(),
+        format!("{} {}.", banner.failure.cause, banner.failure.action),
+        button.map(|b| b.into_any_element()),
+    )
+}
+
+/// A banner: a card with a coloured outline, a status dot, the title in
+/// that colour, the explanation in muted text and an action on the right.
+pub fn banner_card(
+    color: gpui::Hsla,
+    title: impl Into<gpui::SharedString>,
+    text: impl Into<gpui::SharedString>,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    ui::card()
+        .flex_none()
+        .border_color(color.opacity(0.45))
         .child(
-            v_flex()
-                .min_w_0()
+            h_flex()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(cx.theme().danger)
-                        .child(banner.title()),
+                    h_flex()
+                        .min_w_0()
+                        .gap_3()
+                        .child(div().flex_none().size(px(8.)).rounded(px(1.)).bg(color))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::TITLE_SIZE)
+                                        .text_color(color)
+                                        .child(title.into()),
+                                )
+                                .child(ui::label(text)),
+                        ),
                 )
-                .child(div().text_xs().child(format!(
-                    "{} {}.",
-                    banner.failure.cause, banner.failure.action
-                ))),
+                .children(action),
         )
-        .children(button)
         .into_any_element()
 }
 
@@ -636,15 +837,31 @@ struct DraggedJob {
 }
 
 impl Render for DraggedJob {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_2()
             .py_1()
-            .rounded_md()
-            .bg(cx.theme().accent)
+            .rounded(crate::theme::CONTROL_RADIUS)
+            .bg(Palette::raised())
+            .border_1()
+            .border_color(Palette::white())
             .text_sm()
+            .text_color(Palette::white())
             .opacity(0.9)
             .child(self.label.clone())
+    }
+}
+
+/// The colour of a Job's status tag: white for the Owner's turn, green for
+/// done, red for failed, muted for the rest.
+fn status_color(job: &Job, now: std::time::SystemTime) -> gpui::Hsla {
+    use vidpipe_core::DisplayStatus;
+    match job.display_status(now) {
+        DisplayStatus::ReadyForReview | DisplayStatus::Running => Palette::white(),
+        DisplayStatus::Done | DisplayStatus::Scheduled => Palette::good(),
+        DisplayStatus::Failed => Palette::bad(),
+        DisplayStatus::WaitingForConnection | DisplayStatus::WaitingToRetry => Palette::warning(),
+        DisplayStatus::Waiting | DisplayStatus::Cancelled => Palette::muted(),
     }
 }
 
@@ -656,7 +873,6 @@ fn render_job(
     cx: &Context<Workspace>,
 ) -> AnyElement {
     let id = job.id;
-    let failed = job.status == JobStatus::Failed;
     let waiting = job.status == JobStatus::Waiting;
     let dragged = DraggedJob {
         id,
@@ -668,9 +884,7 @@ fn render_job(
             this.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
         })
         // Dropping a waiting Job here puts it in this Job's place.
-        .drag_over::<DraggedJob>(|style, _, _, cx| {
-            style.border_t_2().border_color(cx.theme().primary)
-        })
+        .drag_over::<DraggedJob>(|style, _, _, _| style.border_t_2().border_color(Palette::white()))
         .on_drop(cx.listener(move |this, dragged: &DraggedJob, _, cx| {
             this.send(
                 Command::MoveJob {
@@ -680,54 +894,65 @@ fn render_job(
                 cx,
             )
         }))
-        .justify_between()
+        .gap_3()
         .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(if shown {
-            cx.theme().accent
-        } else {
-            cx.theme().muted
-        })
-        .when(failed, |this| {
-            this.border_l_4()
-                .border_color(cx.theme().danger)
-                .bg(cx.theme().danger.opacity(0.12))
-        })
+        .py(px(7.))
+        .border_b_1()
+        .border_color(Palette::border())
+        .when(shown, |this| this.bg(Palette::raised()))
+        .when(!shown, |this| this.hover(|s| s.bg(Palette::hover())))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.selected = Some(id);
             cx.notify();
         }))
         .child(
-            v_flex()
-                .min_w_0()
-                .child(div().text_sm().child(video_label(job)))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(job.source_url.clone()),
-                ),
+            div()
+                .flex_none()
+                .w(px(2.))
+                .h(px(16.))
+                .when(shown, |this| this.bg(Palette::white())),
         )
         .child(
             div()
+                .flex_none()
+                .w(px(20.))
                 .text_xs()
-                .text_color(if failed {
-                    cx.theme().danger
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .child(stage_and_status(job, now)),
+                .text_color(Palette::muted())
+                .child(format!("{:02}", index + 1)),
         )
+        .child(
+            div()
+                .flex_none()
+                .w(px(200.))
+                .text_sm()
+                .text_color(if shown {
+                    Palette::white()
+                } else {
+                    Palette::text()
+                })
+                .child(video_label(job)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_xs()
+                .text_color(Palette::muted())
+                .child(job.source_url.clone()),
+        )
+        .child(ui::tag(stage_and_status(job, now), status_color(job, now)))
         .into_any_element()
 }
 
-fn log_line(text: String, cx: &Context<Workspace>) -> gpui::Div {
+fn log_line(text: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .text_xs()
-        .text_color(cx.theme().foreground)
-        .child(text)
+        .text_color(Palette::text())
+        .child(text.into())
 }
 
 /// A failure in the log: title, cause and action, with the raw error behind
@@ -743,15 +968,16 @@ fn failure_line(
     let key = hasher.finish();
     let open = shown.contains(&key);
     v_flex()
+        .gap_0p5()
         .child(
-            log_line(failure.title.clone(), cx)
-                .font_semibold()
-                .text_color(cx.theme().danger),
+            h_flex()
+                .gap_2()
+                .child(ui::tag("ERR", Palette::bad()))
+                .child(log_line(failure.title.clone()).text_color(Palette::bad())),
         )
-        .child(log_line(
-            format!("{} {}.", failure.cause, failure.action),
-            cx,
-        ))
+        .child(
+            log_line(format!("{} {}.", failure.cause, failure.action)).text_color(Palette::muted()),
+        )
         .when(!failure.details.is_empty(), |this| {
             this.child(
                 h_flex().child(
@@ -769,7 +995,11 @@ fn failure_line(
             )
             .when(open, |this| {
                 this.child(
-                    log_line(failure.details.clone(), cx).text_color(cx.theme().muted_foreground),
+                    log_line(failure.details.clone())
+                        .p_2()
+                        .rounded(crate::theme::CONTROL_RADIUS)
+                        .bg(Palette::raised())
+                        .text_color(Palette::muted()),
                 )
             })
         })

@@ -97,10 +97,10 @@ impl Failure {
     pub(crate) fn queue_not_loaded(error: StoreError) -> Self {
         Self {
             title: "Couldn't load the Queue".into(),
-            cause: "vidpipe's saved data couldn't be read. The file may be damaged, \
+            cause: "Relay's saved data couldn't be read. The file may be damaged, \
                     or the disk may be full or unavailable."
                 .into(),
-            action: "Quit and reopen vidpipe".into(),
+            action: "Quit and reopen Relay".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -109,7 +109,7 @@ impl Failure {
     pub(crate) fn queue_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't save the Queue".into(),
-            cause: "The links weren't added because vidpipe couldn't write its saved data. \
+            cause: "The links weren't added because Relay couldn't write its saved data. \
                     The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then paste the links again".into(),
@@ -121,7 +121,7 @@ impl Failure {
     pub(crate) fn queue_order_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't change the Queue".into(),
-            cause: "vidpipe couldn't write its saved data, so the Queue was left as it was. \
+            cause: "Relay couldn't write its saved data, so the Queue was left as it was. \
                     The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then try again".into(),
@@ -133,10 +133,10 @@ impl Failure {
     pub(crate) fn settings_not_loaded(error: StoreError) -> Self {
         Self {
             title: "Couldn't load your settings".into(),
-            cause: "vidpipe couldn't read its saved data, so the Channel and notification \
+            cause: "Relay couldn't read its saved data, so the Channel and notification \
                     settings are back to their defaults for now."
                 .into(),
-            action: "Quit and reopen vidpipe; if it keeps happening, check the disk".into(),
+            action: "Quit and reopen Relay; if it keeps happening, check the disk".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -145,7 +145,7 @@ impl Failure {
     pub(crate) fn settings_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't save your settings".into(),
-            cause: "vidpipe couldn't write its saved data, so the change wasn't kept. \
+            cause: "Relay couldn't write its saved data, so the change wasn't kept. \
                     The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then change the setting again".into(),
@@ -157,7 +157,7 @@ impl Failure {
     pub(crate) fn job_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't save a Job's progress".into(),
-            cause: "vidpipe couldn't write its saved data, so after a relaunch this Job \
+            cause: "Relay couldn't write its saved data, so after a relaunch this Job \
                     may repeat a Stage it already finished. The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space".into(),
@@ -200,13 +200,13 @@ impl Failure {
     pub(crate) fn tools(tool: Tool, step: &FailedStep, error: ToolsError) -> Self {
         let name = tool.name();
         let reason = match error.kind {
-            ToolsErrorKind::Offline => "vidpipe couldn't reach the download server. \
+            ToolsErrorKind::Offline => "Relay couldn't reach the download server. \
                                         Your internet connection may be down."
                 .to_owned(),
             ToolsErrorKind::Download => "The download server returned an error or the \
                                          download was cut short. The server may be busy."
                 .to_owned(),
-            ToolsErrorKind::Disk => "vidpipe couldn't write to its support folder. \
+            ToolsErrorKind::Disk => "Relay couldn't write to its support folder. \
                                      The disk may be full or unavailable."
                 .to_owned(),
             ToolsErrorKind::Broken => format!(
@@ -222,7 +222,7 @@ impl Failure {
         let (title, cause) = match step {
             FailedStep::Install => (
                 format!("Couldn't install {name}"),
-                format!("vidpipe needs {name} to fetch videos. {reason}"),
+                format!("Relay needs {name} to fetch videos. {reason}"),
             ),
             FailedStep::Update { installed } => (
                 format!("Couldn't update {name}"),
@@ -245,8 +245,8 @@ impl Failure {
     pub(crate) fn facebook_unavailable() -> Self {
         Self {
             title: "Facebook isn't available".into(),
-            cause: "vidpipe started without its Facebook connection.".into(),
-            action: "Quit and reopen vidpipe".into(),
+            cause: "Relay started without its Facebook connection.".into(),
+            action: "Quit and reopen Relay".into(),
             kind: FailureKind::Other,
             details: "Pipeline opened without Facebook ports".into(),
         }
@@ -267,7 +267,7 @@ impl Failure {
     pub(crate) fn app_secret_missing() -> Self {
         Self {
             title: "The App Secret is missing".into(),
-            cause: "vidpipe needs your app's App Secret to finish the Facebook login.".into(),
+            cause: "Relay needs your app's App Secret to finish the Facebook login.".into(),
             action: "Copy the App Secret from your app's Settings > Basic page on \
                      developers.facebook.com"
                 .into(),
@@ -279,7 +279,7 @@ impl Failure {
     pub(crate) fn app_not_set_up() -> Self {
         Self {
             title: "Add your Facebook app before connecting".into(),
-            cause: "vidpipe logs in through your own Facebook developer app, \
+            cause: "Relay logs in through your own Facebook developer app, \
                     and its App ID and App Secret aren't saved yet."
                 .into(),
             action: "Follow the setup steps in Settings > Facebook, then save the App ID \
@@ -293,10 +293,10 @@ impl Failure {
     pub(crate) fn keychain_not_saved(error: SecretsError) -> Self {
         Self {
             title: "Couldn't save to the Keychain".into(),
-            cause: "macOS didn't let vidpipe save to your Keychain. \
+            cause: "macOS didn't let Relay save to your Keychain. \
                     The Keychain may be locked, or access was denied."
                 .into(),
-            action: "Unlock your Keychain, allow vidpipe access, then try again".into(),
+            action: "Unlock your Keychain, allow Relay access, then try again".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -305,10 +305,10 @@ impl Failure {
     pub(crate) fn keychain_not_read(error: SecretsError) -> Self {
         Self {
             title: "Couldn't read from the Keychain".into(),
-            cause: "macOS didn't let vidpipe read its saved Facebook details. \
+            cause: "macOS didn't let Relay read its saved Facebook details. \
                     The Keychain may be locked, or access was denied."
                 .into(),
-            action: "Unlock your Keychain, allow vidpipe access, then try again".into(),
+            action: "Unlock your Keychain, allow Relay access, then try again".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -329,7 +329,7 @@ impl Failure {
         Self {
             title: "Couldn't start the Facebook login".into(),
             cause: format!(
-                "vidpipe listens on port {port} for the browser to come back from Facebook, \
+                "Relay listens on port {port} for the browser to come back from Facebook, \
                  and another app is using that port."
             ),
             action: "Quit the other app, or restart your Mac, then try again".into(),
@@ -357,7 +357,7 @@ impl Failure {
     /// The loopback redirect failed while waiting for the browser.
     pub fn login_redirect_failed(details: String) -> Self {
         Self::login_not_finished(
-            "vidpipe couldn't receive the browser's answer from Facebook.",
+            "Relay couldn't receive the browser's answer from Facebook.",
             details,
         )
     }
@@ -365,9 +365,9 @@ impl Failure {
     /// vidpipe's saved data at `path` couldn't be opened at launch.
     pub fn store_not_opened(path: &std::path::Path, error: StoreError) -> Self {
         Self {
-            title: "Couldn't open vidpipe's saved data".into(),
+            title: "Couldn't open Relay's saved data".into(),
             cause: format!("The database at {} couldn't be opened.", path.display()),
-            action: "Quit and reopen vidpipe".into(),
+            action: "Quit and reopen Relay".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -376,8 +376,8 @@ impl Failure {
     pub(crate) fn facebook_not_loaded(error: StoreError) -> Self {
         Self {
             title: "Couldn't load the Facebook connection".into(),
-            cause: "vidpipe's saved data couldn't be read, so your Pages aren't shown.".into(),
-            action: "Quit and reopen vidpipe".into(),
+            cause: "Relay's saved data couldn't be read, so your Pages aren't shown.".into(),
+            action: "Quit and reopen Relay".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -386,7 +386,7 @@ impl Failure {
     pub(crate) fn facebook_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't save the Facebook connection".into(),
-            cause: "vidpipe couldn't write its saved data. The disk may be full or unavailable."
+            cause: "Relay couldn't write its saved data. The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space, then try again".into(),
             kind: FailureKind::Other,
@@ -414,10 +414,10 @@ impl Failure {
                 "Click Connect Facebook to log in again",
             ),
             PublisherErrorKind::PermissionMissing => (
-                "vidpipe is missing a Facebook permission",
-                "A permission vidpipe needs (pages_show_list, pages_read_engagement or \
+                "Relay is missing a Facebook permission",
+                "A permission Relay needs (pages_show_list, pages_read_engagement or \
                  pages_manage_posts) was turned off during login.",
-                "Click Connect Facebook and allow every permission vidpipe asks for",
+                "Click Connect Facebook and allow every permission Relay asks for",
             ),
             PublisherErrorKind::RateLimited => (
                 SLOW_DOWN,
@@ -466,10 +466,10 @@ impl Failure {
     pub(crate) fn stats_not_loaded(error: StoreError) -> Self {
         Self {
             title: "Couldn't load Stats".into(),
-            cause: "vidpipe couldn't read its recorded Stats, so the Stats view is empty \
+            cause: "Relay couldn't read its recorded Stats, so the Stats view is empty \
                     for now. Your Queue and History aren't affected."
                 .into(),
-            action: "Quit and reopen vidpipe".into(),
+            action: "Quit and reopen Relay".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -478,7 +478,7 @@ impl Failure {
     pub(crate) fn stats_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't save Stats".into(),
-            cause: "vidpipe couldn't record this step for the Stats view, so Stats will \
+            cause: "Relay couldn't record this step for the Stats view, so Stats will \
                     miss it. The Job itself goes on. The disk may be full or unavailable."
                 .into(),
             action: "Free up disk space".into(),
@@ -500,7 +500,7 @@ impl Failure {
     pub(crate) fn publish_interrupted() -> Self {
         Self {
             title: "Publishing was interrupted".into(),
-            cause: "vidpipe quit while Facebook was posting the video, so it may already be \
+            cause: "Relay quit while Facebook was posting the video, so it may already be \
                     on your Page."
                 .into(),
             action: "Check your Page, then click Retry only if the video isn't there".into(),
@@ -535,7 +535,7 @@ impl Failure {
     pub(crate) fn history_not_saved(error: StoreError) -> Self {
         Self {
             title: "Couldn't save to History".into(),
-            cause: "The video was published, but vidpipe couldn't write it to History on \
+            cause: "The video was published, but Relay couldn't write it to History on \
                     your Mac. The disk may be full or not writable."
                 .into(),
             action: "Free up some disk space. The post link is still on the Job".into(),
@@ -556,7 +556,7 @@ impl Failure {
             (ScheduleProblem::TooSoon, _) => (
                 "That time is too soon for Facebook",
                 format!(
-                    "Facebook only schedules a {kind} at least 10 minutes ahead, and vidpipe \
+                    "Facebook only schedules a {kind} at least 10 minutes ahead, and Relay \
                      keeps 5 more minutes for the upload."
                 ),
                 "Pick a time at least 15 minutes from now, or Publish now",
@@ -611,8 +611,8 @@ impl Failure {
     pub(crate) fn history_not_loaded(error: StoreError) -> Self {
         Self {
             title: "Couldn't load History".into(),
-            cause: "vidpipe couldn't read its saved History from your Mac.".into(),
-            action: "Quit and reopen vidpipe. If it keeps happening, check Show details".into(),
+            cause: "Relay couldn't read its saved History from your Mac.".into(),
+            action: "Quit and reopen Relay. If it keeps happening, check Show details".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
@@ -621,7 +621,7 @@ impl Failure {
     pub(crate) fn facebook_not_connected() -> Self {
         Self {
             title: "Facebook isn't connected".into(),
-            cause: "vidpipe needs to be connected to your Facebook account to list your Pages."
+            cause: "Relay needs to be connected to your Facebook account to list your Pages."
                 .into(),
             action: "Click Connect Facebook".into(),
             kind: FailureKind::Other,
@@ -652,19 +652,19 @@ impl Failure {
     pub(crate) fn keychain_not_deleted(error: SecretsError) -> Self {
         Self {
             title: "Couldn't remove the Facebook login from the Keychain".into(),
-            cause: "macOS didn't let vidpipe change your Keychain, so you're still connected. \
+            cause: "macOS didn't let Relay change your Keychain, so you're still connected. \
                     The Keychain may be locked, or access was denied."
                 .into(),
-            action: "Unlock your Keychain, allow vidpipe access, then disconnect again".into(),
+            action: "Unlock your Keychain, allow Relay access, then disconnect again".into(),
             kind: FailureKind::Other,
             details: error.details,
         }
     }
 }
 
-const LOGIN_ENDED: &str = "Facebook no longer accepts vidpipe's login. It lasts about 60 days, \
+const LOGIN_ENDED: &str = "Facebook no longer accepts Relay's login. It lasts about 60 days, \
                            and ends sooner if you change your Facebook password or remove the app.";
-const SLOW_DOWN: &str = "Facebook asked vidpipe to slow down";
+const SLOW_DOWN: &str = "Facebook asked Relay to slow down";
 
 /// Each Fetch failure category's title, likely cause and primary action.
 fn fetch_message(kind: FetchErrorKind) -> (&'static str, &'static str, &'static str) {
@@ -681,11 +681,11 @@ fn fetch_message(kind: FetchErrorKind) -> (&'static str, &'static str, &'static 
         ),
         FetchErrorKind::Offline => (
             "You're offline",
-            "vidpipe couldn't reach TikTok. Your internet connection may be down.",
+            "Relay couldn't reach TikTok. Your internet connection may be down.",
             "Check your internet connection. Waiting Jobs carry on by themselves when it's back",
         ),
         FetchErrorKind::UnsupportedLink => (
-            "vidpipe can't download this link",
+            "Relay can't download this link",
             "It doesn't lead to a single TikTok video. It may be a profile, a sound or a \
              photo post.",
             "Paste a link to a TikTok video instead",
@@ -704,7 +704,7 @@ fn publish_message(kind: PublishErrorKind) -> (&'static str, &'static str, &'sta
     match kind {
         PublishErrorKind::NotConnected => (
             "Facebook isn't connected",
-            "vidpipe needs your Facebook account to publish to your Page.",
+            "Relay needs your Facebook account to publish to your Page.",
             "Connect Facebook. The Job publishes by itself once you're connected",
         ),
         PublishErrorKind::AccessRevoked => (
@@ -713,9 +713,9 @@ fn publish_message(kind: PublishErrorKind) -> (&'static str, &'static str, &'sta
             "Reconnect Facebook. The Job publishes by itself once you're connected",
         ),
         PublishErrorKind::PermissionMissing => (
-            "vidpipe can't post to {page}",
-            "A permission vidpipe needs was turned off, or your role on the Page changed.",
-            "Reconnect Facebook and allow every permission vidpipe asks for",
+            "Relay can't post to {page}",
+            "A permission Relay needs was turned off, or your role on the Page changed.",
+            "Reconnect Facebook and allow every permission Relay asks for",
         ),
         PublishErrorKind::VideoRejected => (
             "Facebook rejected the video",
@@ -726,17 +726,17 @@ fn publish_message(kind: PublishErrorKind) -> (&'static str, &'static str, &'sta
         PublishErrorKind::RateLimited => (
             SLOW_DOWN,
             "Too many requests reached Facebook in a short time.",
-            "Nothing to do. vidpipe tries again by itself in 10 minutes",
+            "Nothing to do. Relay tries again by itself in 10 minutes",
         ),
         PublishErrorKind::Offline => (
             "Publishing waits for the internet",
-            "vidpipe couldn't reach Facebook. Your internet connection may be down.",
+            "Relay couldn't reach Facebook. Your internet connection may be down.",
             "Check your internet connection. Publishing carries on by itself when it's back",
         ),
         PublishErrorKind::ReelDailyLimit => (
             "The Page has reached its Reel limit",
-            "Facebook allows 30 Reels a day from apps like vidpipe on each Page.",
-            "Nothing to do. vidpipe posts it as a Page Video instead",
+            "Facebook allows 30 Reels a day from apps like Relay on each Page.",
+            "Nothing to do. Relay posts it as a Page Video instead",
         ),
         PublishErrorKind::Unknown => (
             "Couldn't publish to {page}",

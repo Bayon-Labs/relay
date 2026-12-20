@@ -46,7 +46,7 @@ fn the_browser_coming_back_hands_over_the_full_redirect_url() {
 
     assert!(favicon.starts_with("HTTP/1.1 404"), "{favicon}");
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-    assert!(page.contains("go back to vidpipe"), "{page}");
+    assert!(page.contains("go back to Relay"), "{page}");
     assert_eq!(
         waiting.join().unwrap().unwrap(),
         format!("http://localhost:{port}/facebook/callback?code=AQD%2Fcode&state=abc123")

@@ -359,7 +359,7 @@ fn usage_unreadable(library: &LibraryModel, error: LibraryError) -> Failure {
     Failure {
         title: "Couldn't measure the Library".into(),
         cause: format!(
-            "vidpipe couldn't read the Library folder {}. It may have been moved, \
+            "Relay couldn't read the Library folder {}. It may have been moved, \
              or its disk may be unavailable.",
             library.folder.display()
         ),
@@ -396,7 +396,7 @@ fn cleanup_failed(details: String) -> Failure {
 fn settings_not_loaded(error: StoreError) -> Failure {
     Failure {
         title: "Couldn't load the Library settings".into(),
-        cause: "vidpipe's saved data couldn't be read, so the default Library folder \
+        cause: "Relay's saved data couldn't be read, so the default Library folder \
                 and size cap are used."
             .into(),
         action: "Check the Library in Settings".into(),
@@ -408,7 +408,7 @@ fn settings_not_loaded(error: StoreError) -> Failure {
 fn settings_not_saved(error: StoreError) -> Failure {
     Failure {
         title: "Couldn't save the Library settings".into(),
-        cause: "vidpipe couldn't write its saved data. The disk may be full or unavailable.".into(),
+        cause: "Relay couldn't write its saved data. The disk may be full or unavailable.".into(),
         action: "Free up disk space, then try again".into(),
         kind: FailureKind::Other,
         details: error.details,

@@ -46,7 +46,7 @@ impl PageAvailability {
                  Ask a Page admin to give you Facebook access with content permission.",
             ),
             PageAvailability::NoPageToken => Some(
-                "Facebook didn't give vidpipe access to this Page. \
+                "Facebook didn't give Relay access to this Page. \
                  Connect Facebook again and select this Page when Facebook asks.",
             ),
         }
@@ -213,7 +213,7 @@ impl Facebook {
         };
         if param("state") != Some(login.state.as_str()) {
             return Err(Failure::login_not_finished(
-                "The browser came back from a login vidpipe didn't start.",
+                "The browser came back from a login Relay didn't start.",
                 "redirect state doesn't match the login's state".into(),
             ));
         }

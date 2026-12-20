@@ -11,12 +11,12 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{HistoryFilter, HistoryRow, HistoryStatus, PageId, ReadModel};
 
 use super::Workspace;
+use crate::theme::Palette;
+use crate::ui::{self, placeholder, titled_card};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -99,12 +99,12 @@ impl Workspace {
         let view = &self.history;
         let rows = model.find_history_at(&view.filter(cx), self.now());
         let list: AnyElement = if model.history.is_empty() {
-            muted("Published videos appear here.", cx)
+            placeholder("Published videos appear here.")
         } else if rows.is_empty() {
-            muted("Nothing in History matches.", cx)
+            placeholder("Nothing in History matches.")
         } else {
             v_flex()
-                .gap_1()
+                .child(header_row())
                 .children(
                     rows.iter()
                         .enumerate()
@@ -112,24 +112,44 @@ impl Workspace {
                 )
                 .into_any_element()
         };
-        v_flex()
-            .size_full()
-            .gap_2()
-            .child(
-                Input::new(&view.search)
-                    .prefix(IconName::Search)
-                    .cleanable(true),
+        let periods = Period::ALL.into_iter().enumerate().map(|(index, period)| {
+            ui::segment(
+                ("history-period", index),
+                period.label(),
+                view.period == period,
             )
-            .child(self.render_history_filters(model, cx))
-            .child(
-                div()
-                    .id("history-rows")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-            .into_any_element()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.history.period = period;
+                cx.notify();
+            }))
+        });
+        let right = h_flex()
+            .gap_3()
+            .child(ui::label(format!(
+                "{} of {}",
+                rows.len(),
+                model.history.len()
+            )))
+            .child(ui::segmented().children(periods))
+            .into_any_element();
+        titled_card(
+            "History",
+            Some(right),
+            v_flex()
+                .size_full()
+                .gap_3()
+                .child(self.render_history_filters(model, cx))
+                .child(
+                    div()
+                        .id("history-rows")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(list),
+                ),
+        )
+        .flex_1()
+        .into_any_element()
     }
 
     fn render_history_filters(&self, model: &ReadModel, cx: &mut Context<Self>) -> AnyElement {
@@ -144,106 +164,130 @@ impl Workspace {
             )
             .enumerate()
             .map(|(index, (page, label))| {
-                Button::new(("history-page", index))
-                    .xsmall()
-                    .label(label)
-                    .selected(view.page == page)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let active = view.page == page;
+                ui::segment(("history-page", index), label, active).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
                         this.history.page = page.clone();
                         cx.notify();
-                    }))
+                    },
+                ))
             });
-        let periods = Period::ALL.into_iter().enumerate().map(|(index, period)| {
-            Button::new(("history-period", index))
-                .xsmall()
-                .label(period.label())
-                .selected(view.period == period)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.history.period = period;
-                    cx.notify();
-                }))
-        });
         let statuses = std::iter::once(None)
             .chain(HistoryStatus::ALL.map(Some))
             .enumerate()
             .map(|(index, status)| {
-                Button::new(("history-status", index))
-                    .xsmall()
-                    .label(status.map_or("Any status", HistoryStatus::name))
-                    .selected(view.status == status)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.history.status = status;
-                        cx.notify();
-                    }))
+                ui::segment(
+                    ("history-status", index),
+                    status.map_or("Any status", HistoryStatus::name),
+                    view.status == status,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.history.status = status;
+                    cx.notify();
+                }))
             });
-        v_flex()
-            .gap_1()
-            .child(h_flex().flex_wrap().gap_1().children(pages))
+        h_flex()
+            .flex_wrap()
+            .gap_3()
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(periods)
-                    .child(div().w(px(8.)))
-                    .children(statuses),
+                div().w(px(320.)).child(
+                    Input::new(&view.search)
+                        .small()
+                        .prefix(IconName::Search)
+                        .cleanable(true),
+                ),
             )
+            .child(ui::segmented().children(pages))
+            .child(div().w(px(1.)).h(px(16.)).bg(Palette::border()))
+            .child(ui::segmented().children(statuses))
             .into_any_element()
     }
 }
 
-/// One finished Job: video, Page, post type, time, status and link.
-fn history_row(index: usize, row: &HistoryRow, cx: &mut Context<Workspace>) -> AnyElement {
-    let entry = row.entry;
-    let link = entry.post.link.clone();
+const PAGE_W: f32 = 170.;
+const TYPE_W: f32 = 100.;
+const TIME_W: f32 = 140.;
+const STATUS_W: f32 = 110.;
+const OPEN_W: f32 = 100.;
+
+fn header_row() -> impl IntoElement {
     h_flex()
-        .id(("history", index))
-        .justify_between()
         .gap_3()
         .px_2()
         .py_1()
-        .rounded_md()
-        .bg(cx.theme().muted)
+        .border_b_1()
+        .border_color(Palette::border())
+        .text_xs()
+        .text_color(Palette::muted())
+        .child(div().flex_1().child("Video"))
+        .child(div().w(px(PAGE_W)).child("Page"))
+        .child(div().w(px(TYPE_W)).child("Type"))
+        .child(div().w(px(TIME_W)).child("Time"))
+        .child(div().w(px(STATUS_W)).child("Status"))
+        .child(div().w(px(OPEN_W)))
+}
+
+/// One finished Job: video, Page, post type, time, status and link.
+fn history_row(index: usize, row: &HistoryRow, _cx: &mut Context<Workspace>) -> AnyElement {
+    let entry = row.entry;
+    let link = entry.post.link.clone();
+    let status = match row.status {
+        HistoryStatus::PostedAgain => Palette::warning(),
+        HistoryStatus::Scheduled => Palette::light_grey(),
+        HistoryStatus::Published => Palette::good(),
+    };
+    h_flex()
+        .id(("history", index))
+        .gap_3()
+        .px_2()
+        .py(px(6.))
+        .border_b_1()
+        .border_color(Palette::border())
+        .hover(|s| s.bg(Palette::hover()))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().text_sm().child(format!("Video {}", entry.video_id)))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(entry.source_url.clone()),
+                        .text_sm()
+                        .text_color(Palette::white())
+                        .child(format!("Video {}", entry.video_id)),
+                )
+                .child(
+                    ui::label(entry.source_url.clone())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
                 ),
+        )
+        .child(div().w(px(PAGE_W)).text_xs().child(entry.page_name.clone()))
+        .child(
+            h_flex()
+                .w(px(TYPE_W))
+                .child(ui::tag(entry.post.post_type.name(), Palette::text())),
+        )
+        .child(
+            div()
+                .w(px(TIME_W))
+                .text_xs()
+                .text_color(Palette::muted())
+                .child(local_time(entry.post.published_at)),
         )
         .child(
             h_flex()
-                .gap_3()
-                .flex_none()
-                .text_xs()
-                .child(div().font_semibold().child(entry.page_name.clone()))
-                .child(entry.post.post_type.name())
-                .child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(local_time(entry.post.published_at)),
-                )
-                .child(
-                    div()
-                        .text_color(match row.status {
-                            HistoryStatus::PostedAgain => cx.theme().warning,
-                            HistoryStatus::Scheduled => cx.theme().info,
-                            HistoryStatus::Published => cx.theme().success,
-                        })
-                        .child(row.status.name()),
-                )
-                .child(
-                    Button::new(("history-open", index))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::ExternalLink)
-                        .label("Open post")
-                        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&link)),
-                ),
+                .w(px(STATUS_W))
+                .child(ui::tag(row.status.name(), status)),
+        )
+        .child(
+            div().w(px(OPEN_W)).child(
+                Button::new(("history-open", index))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ExternalLink)
+                    .label("Open post")
+                    .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&link)),
+            ),
         )
         .into_any_element()
 }
@@ -254,12 +298,4 @@ pub fn local_time(time: SystemTime) -> String {
         .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
         .map(|z| z.strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default()
-}
-
-fn muted(text: &'static str, cx: &Context<Workspace>) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-        .into_any_element()
 }

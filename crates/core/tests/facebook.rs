@@ -469,12 +469,12 @@ fn facebook_failures_during_login_are_explained_in_plain_language() {
         (
             PublisherStep::Pages,
             PublisherErrorKind::PermissionMissing,
-            "vidpipe is missing a Facebook permission",
+            "Relay is missing a Facebook permission",
         ),
         (
             PublisherStep::Account,
             PublisherErrorKind::RateLimited,
-            "Facebook asked vidpipe to slow down",
+            "Facebook asked Relay to slow down",
         ),
         (
             PublisherStep::Pages,
