@@ -121,7 +121,8 @@ pub struct Job {
     pub status: JobStatus,
     /// Set once Fetch has finished.
     pub info: Option<VideoInfo>,
-    /// Why the Job's Stage failed, when its status is Failed.
+    /// Why the Job's Stage failed, when its status is Failed, or why it
+    /// waits, when a fetch found the connection down.
     pub failure: Option<Failure>,
     /// Download progress while Fetch is running. Never saved.
     pub download: Option<FetchProgress>,

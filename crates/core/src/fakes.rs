@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::{
-    Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchProgress,
-    FetchedVideo, Fetcher, InstalledTool, Job, ListedPage, LoginRequest, PageId, PageToken,
-    Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError, Store,
-    StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager, Transform, TransformError,
+    Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
+    FetchProgress, FetchedVideo, Fetcher, InstalledTool, Job, ListedPage, LoginRequest, PageId,
+    PageToken, Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError,
+    Store, StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager, Transform, TransformError,
     TransformInput, TransformOutput, TransformProgress, UserToken,
 };
 
@@ -435,12 +435,12 @@ impl FakeFetcher {
             .insert(url.to_owned(), Ok(video));
     }
 
-    pub fn fail(&self, url: &str, details: &str) {
+    pub fn fail(&self, url: &str, kind: FetchErrorKind, details: &str) {
         self.state
             .lock()
             .unwrap()
             .answers
-            .insert(url.to_owned(), Err(FetchError::new(details)));
+            .insert(url.to_owned(), Err(FetchError::new(kind, details)));
     }
 
     /// Every link fetched so far, in order.
@@ -483,7 +483,12 @@ impl Fetcher for FakeFetcher {
                 bytes_per_second: Some(speed),
             });
         }
-        answer.unwrap_or_else(|| Err(FetchError::new(format!("no answer for {url}"))))
+        answer.unwrap_or_else(|| {
+            Err(FetchError::new(
+                FetchErrorKind::Unknown,
+                format!("no answer for {url}"),
+            ))
+        })
     }
 }
 

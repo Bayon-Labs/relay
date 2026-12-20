@@ -49,6 +49,6 @@ Later adapters go in sibling crates named after their port: `crates/fetcher-ytdl
 Tests drive the core's public API against fakes; adapters get contract tests
 (`crates/store-sqlite/tests/`, `crates/publisher-facebook/tests/` against a local
 fake Graph API, and `crates/fetcher-ytdlp/tests/fetch_contract.rs` on recorded yt-dlp JSON
-in `tests/fixtures/`). The real-Keychain test is ignored by default; on a Mac run
+and error output in `tests/fixtures/`). The real-Keychain test is ignored by default; on a Mac run
 `cargo test -p vidpipe-secrets-keychain -- --ignored`. GPUI views aren't unit-tested.
 On Linux, building the app crate needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`.

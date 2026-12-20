@@ -24,12 +24,12 @@ pub use facebook::{
 };
 pub use failure::Failure;
 pub use fetch::{
-    FetchError, FetchProgress, FetchReport, FetchRequest, FetchStep, FetchedVideo, Fetcher,
-    run_fetch,
+    FetchError, FetchErrorKind, FetchProgress, FetchReport, FetchRequest, FetchStep, FetchedVideo,
+    Fetcher, run_fetch,
 };
 pub use job::{Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
 pub use notice::Notice;
-pub use pipeline::{Command, Event, Pipeline, ReadModel};
+pub use pipeline::{Banner, Command, Event, Pipeline, ReadModel};
 pub use publisher::{
     FacebookApp, ListedPage, LoginRequest, PageToken, Publisher, PublisherError,
     PublisherErrorKind, UserToken,

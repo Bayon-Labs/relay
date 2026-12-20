@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
-use vidpipe_core::{FetchError, FetchProgress, FetchedVideo, Fetcher, Tool};
+use vidpipe_core::{FetchError, FetchErrorKind, FetchProgress, FetchedVideo, Fetcher, Tool};
 
 use crate::tools::ManagedTools;
 
@@ -89,17 +89,21 @@ impl VideoMetadata {
     pub fn parse(json: &str) -> Result<Self, FetchError> {
         let info: Info = serde_json::from_str(json).map_err(|error| {
             let start: String = json.chars().take(500).collect();
-            FetchError::new(format!(
-                "yt-dlp's metadata couldn't be read: {error}\n{start}"
-            ))
+            FetchError::new(
+                FetchErrorKind::ToolBroken,
+                format!("yt-dlp's metadata couldn't be read: {error}\n{start}"),
+            )
         })?;
         if let Some(note) = &info.format_note
             && note.to_ascii_lowercase().contains("watermark")
         {
-            return Err(FetchError::new(format!(
-                "yt-dlp chose a watermarked format ({}: {note})",
-                info.format_id.as_deref().unwrap_or("unknown")
-            )));
+            return Err(FetchError::new(
+                FetchErrorKind::ToolBroken,
+                format!(
+                    "yt-dlp chose a watermarked format ({}: {note})",
+                    info.format_id.as_deref().unwrap_or("unknown")
+                ),
+            ));
         }
         let title = info.title.unwrap_or_default();
         Ok(Self {
@@ -136,6 +140,59 @@ pub fn parse_progress(line: &str) -> Option<FetchProgress> {
         total: total.or(estimate),
         bytes_per_second,
     })
+}
+
+/// Puts a failed yt-dlp run in a Fetch failure category, from its error
+/// output. The wording comes from yt-dlp's source and recorded runs; see
+/// `tests/fixtures/errors`. Network errors come first, since yt-dlp adds
+/// "please report this issue" to some of them.
+pub fn classify_error(output: &str) -> FetchErrorKind {
+    const OFFLINE: &[&str] = &[
+        "nodename nor servname",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "getaddrinfo failed",
+        "failed to resolve",
+        "network is unreachable",
+        "network is down",
+        "no route to host",
+        "connection reset",
+        "connection aborted",
+        "connection refused",
+        "timed out",
+        "internet connection appears to be offline",
+    ];
+    const UNSUPPORTED: &[&str] = &["unsupported url", "is not a valid url"];
+    const UNAVAILABLE: &[&str] = &[
+        "this video is private",
+        "account is private",
+        "video not available",
+        "video unavailable",
+        "post is unavailable",
+        "has been removed",
+        "ip address is blocked",
+        "not available in your",
+    ];
+    const TOOL_BROKEN: &[&str] = &[
+        "unable to extract",
+        "unable to find video in feed",
+        "requested format is not available",
+        "no video formats found",
+        "please report this issue",
+    ];
+    let output = output.to_lowercase();
+    let any = |patterns: &[&str]| patterns.iter().any(|p| output.contains(p));
+    if any(OFFLINE) {
+        FetchErrorKind::Offline
+    } else if any(UNSUPPORTED) {
+        FetchErrorKind::UnsupportedLink
+    } else if any(UNAVAILABLE) {
+        FetchErrorKind::Unavailable
+    } else if any(TOOL_BROKEN) {
+        FetchErrorKind::ToolBroken
+    } else {
+        FetchErrorKind::Unknown
+    }
 }
 
 /// Fetches with the managed yt-dlp into the Library folder.
@@ -196,8 +253,12 @@ impl Fetcher for YtDlpFetcher {
     ) -> Result<FetchedVideo, FetchError> {
         let info_path = self.info_path();
         if let Some(dir) = info_path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| FetchError::new(format!("couldn't create {}: {e}", dir.display())))?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                FetchError::new(
+                    FetchErrorKind::Unknown,
+                    format!("couldn't create {}: {e}", dir.display()),
+                )
+            })?;
         }
         let output = self.library.join("%(id)s.%(ext)s");
         let mut child = Command::new(&self.yt_dlp)
@@ -221,10 +282,10 @@ impl Fetcher for YtDlpFetcher {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
-                FetchError::new(format!(
-                    "couldn't run yt-dlp at {}: {e}",
-                    self.yt_dlp.display()
-                ))
+                FetchError::new(
+                    FetchErrorKind::ToolBroken,
+                    format!("couldn't run yt-dlp at {}: {e}", self.yt_dlp.display()),
+                )
             })?;
 
         let mut stderr = child.stderr.take().expect("stderr is piped");
@@ -240,20 +301,26 @@ impl Fetcher for YtDlpFetcher {
                 progress(p);
             }
         }
-        let status = child
-            .wait()
-            .map_err(|e| FetchError::new(format!("yt-dlp didn't finish: {e}")))?;
+        let status = child.wait().map_err(|e| {
+            FetchError::new(
+                FetchErrorKind::Unknown,
+                format!("yt-dlp didn't finish: {e}"),
+            )
+        })?;
         let errors = errors.join().unwrap_or_default();
         let info = std::fs::read_to_string(&info_path);
         let _ = std::fs::remove_file(&info_path);
         if !status.success() {
-            return Err(FetchError::new(format!(
-                "yt-dlp exited with {status}\n{}",
-                errors.trim()
-            )));
+            return Err(FetchError::new(
+                classify_error(&errors),
+                format!("yt-dlp exited with {status}\n{}", errors.trim()),
+            ));
         }
         let info = info.map_err(|e| {
-            FetchError::new(format!("yt-dlp wrote no metadata ({e})\n{}", errors.trim()))
+            FetchError::new(
+                FetchErrorKind::ToolBroken,
+                format!("yt-dlp wrote no metadata ({e})\n{}", errors.trim()),
+            )
         })?;
         let metadata = VideoMetadata::parse(&info)?;
         let file = self
@@ -261,11 +328,14 @@ impl Fetcher for YtDlpFetcher {
             .join(format!("{}.{}", metadata.video_id, metadata.ext));
         let size = std::fs::metadata(&file)
             .map_err(|e| {
-                FetchError::new(format!(
-                    "yt-dlp finished but {} is missing: {e}\n{}",
-                    file.display(),
-                    errors.trim()
-                ))
+                FetchError::new(
+                    FetchErrorKind::Unknown,
+                    format!(
+                        "yt-dlp finished but {} is missing: {e}\n{}",
+                        file.display(),
+                        errors.trim()
+                    ),
+                )
             })?
             .len();
         let poster = self.make_poster(&file, &file.with_extension("jpg"));

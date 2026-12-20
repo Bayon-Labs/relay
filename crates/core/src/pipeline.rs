@@ -1,5 +1,5 @@
 use crate::facebook::Facebook;
-use crate::fetch::{FetchReport, FetchRequest, FetchStep, FetchedVideo};
+use crate::fetch::{FetchErrorKind, FetchReport, FetchRequest, FetchStep, FetchedVideo};
 use crate::link::{FoundLink, find_links};
 use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
@@ -42,6 +42,12 @@ pub enum Command {
     RecordTransform(TransformReport),
     /// The Owner pressed Retry on a failed Job: run its failed Stage again.
     RetryJob(JobId),
+    /// The Owner pressed Update tools & retry: update the tools, then fetch
+    /// every Job whose download tool broke again.
+    UpdateToolsAndRetry,
+    /// The connection is back after [`Event::ConnectionLost`]: Jobs waiting
+    /// for it carry on.
+    ConnectionRestored,
 }
 
 /// What changed after a [`Command`].
@@ -74,6 +80,10 @@ pub enum Event {
     JobChanged(JobId),
     /// A Job reached Review and waits for the Owner.
     ReadyForReview(JobId),
+    /// A fetch found the connection down, so fetching waits. The app should
+    /// watch for the connection to return, then send
+    /// [`Command::ConnectionRestored`].
+    ConnectionLost,
 }
 
 /// A snapshot of everything the app renders.
@@ -89,6 +99,56 @@ pub struct ReadModel {
     pub tools: ToolsStatus,
     /// The Facebook connection and its Pages.
     pub facebook: FacebookModel,
+    /// A fetch found the connection down; fetching waits until it's back.
+    pub offline: bool,
+}
+
+impl ReadModel {
+    /// One banner per way Jobs have failed, in Queue order: Jobs that failed
+    /// the same way share a banner instead of repeating the error.
+    pub fn banners(&self) -> Vec<Banner> {
+        let mut banners: Vec<Banner> = Vec::new();
+        for job in &self.queue {
+            let Some(failure) = &job.failure else {
+                continue;
+            };
+            let same = |b: &&mut Banner| {
+                b.failure.title == failure.title
+                    && b.failure.cause == failure.cause
+                    && b.failure.action == failure.action
+            };
+            match banners.iter_mut().find(same) {
+                Some(banner) => banner.jobs.push(job.id),
+                None => banners.push(Banner {
+                    kind: failure.fetch_kind(),
+                    failure: failure.clone(),
+                    jobs: vec![job.id],
+                }),
+            }
+        }
+        banners
+    }
+}
+
+/// A banner across the top for every Job that failed the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Banner {
+    /// The Fetch failure category, when it's a Fetch failure.
+    pub kind: Option<FetchErrorKind>,
+    /// The first Job's failure; the others differ only in their details.
+    pub failure: Failure,
+    /// The Jobs that failed this way, in Queue order.
+    pub jobs: Vec<JobId>,
+}
+
+impl Banner {
+    /// The failure's title, with the number of Jobs when there are several.
+    pub fn title(&self) -> String {
+        match self.jobs.len() {
+            1 => self.failure.title.clone(),
+            n => format!("{} ({n} Jobs)", self.failure.title),
+        }
+    }
 }
 
 /// The pipeline core. Send it [`Command`]s with [`Pipeline::execute`], which
@@ -124,6 +184,7 @@ impl<S: Store> Pipeline<S> {
                 alerts: Vec::new(),
                 tools: ToolsStatus::default(),
                 facebook: FacebookModel::default(),
+                offline: false,
             },
             next_id,
             facebook: None,
@@ -202,6 +263,8 @@ impl<S: Store> Pipeline<S> {
             Command::RecordFetch(report) => self.record_fetch(report),
             Command::RecordTransform(report) => self.record_transform(report),
             Command::RetryJob(id) => self.retry_job(id),
+            Command::UpdateToolsAndRetry => self.update_tools_and_retry(),
+            Command::ConnectionRestored => self.connection_restored(),
         }
     }
 
@@ -216,7 +279,8 @@ impl<S: Store> Pipeline<S> {
             return Vec::new();
         };
         let stage = queue[index].stage;
-        if stage == Stage::Fetch && !(self.model.tools.ready() && !self.model.tools.is_running()) {
+        let tools_ready = self.model.tools.ready() && !self.model.tools.is_running();
+        if stage == Stage::Fetch && (!tools_ready || self.model.offline) {
             return Vec::new();
         }
         let job = &mut self.model.queue[index];
@@ -334,6 +398,9 @@ impl<S: Store> Pipeline<S> {
                 job.info = Some(video_info(video));
                 self.advance(index)
             }
+            FetchStep::Failed(error) if error.kind == FetchErrorKind::Offline => {
+                self.wait_for_connection(index, Failure::fetch_failed(error))
+            }
             FetchStep::Failed(error) => self.fail(index, Failure::fetch_failed(error)),
         }
     }
@@ -369,18 +436,75 @@ impl<S: Store> Pipeline<S> {
         }
     }
 
+    /// The running Job at `index` found the connection down: it waits, and
+    /// so does every other fetch, until the connection is back.
+    fn wait_for_connection(&mut self, index: usize, failure: Failure) -> Vec<Event> {
+        let job = &mut self.model.queue[index];
+        job.status = JobStatus::Waiting;
+        job.download = None;
+        job.failure = Some(failure.clone());
+        let id = job.id;
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events.push(self.alert(failure));
+        if !self.model.offline {
+            self.model.offline = true;
+            events.push(Event::ConnectionLost);
+        }
+        events
+    }
+
+    fn connection_restored(&mut self) -> Vec<Event> {
+        self.model.offline = false;
+        let mut events = Vec::new();
+        for index in 0..self.model.queue.len() {
+            let job = &self.model.queue[index];
+            let offline =
+                job.failure.as_ref().and_then(Failure::fetch_kind) == Some(FetchErrorKind::Offline);
+            if job.status == JobStatus::Waiting && offline {
+                let id = job.id;
+                self.model.queue[index].failure = None;
+                events.push(Event::JobChanged(id));
+                events.extend(self.save(index));
+            }
+        }
+        events
+    }
+
     fn retry_job(&mut self, id: JobId) -> Vec<Event> {
         let Some(index) = self.job_index(id) else {
             return Vec::new();
         };
+        self.retry(index)
+    }
+
+    /// Puts the failed Job at `index` back in the Queue to run its failed
+    /// Stage again; earlier Stages aren't redone.
+    fn retry(&mut self, index: usize) -> Vec<Event> {
         let job = &mut self.model.queue[index];
         if job.status != JobStatus::Failed {
             return Vec::new();
         }
         job.status = JobStatus::Waiting;
         job.failure = None;
-        let mut events = vec![Event::JobChanged(id)];
+        let mut events = vec![Event::JobChanged(job.id)];
         events.extend(self.save(index));
+        events
+    }
+
+    /// Starts a tools update and retries every Job whose download tool
+    /// broke. They wait in the Queue until the update has finished.
+    fn update_tools_and_retry(&mut self) -> Vec<Event> {
+        let mut events = self.start_tools(ToolsRun::Update);
+        for index in 0..self.model.queue.len() {
+            let kind = self.model.queue[index]
+                .failure
+                .as_ref()
+                .and_then(Failure::fetch_kind);
+            if kind == Some(FetchErrorKind::ToolBroken) {
+                events.extend(self.retry(index));
+            }
+        }
         events
     }
 

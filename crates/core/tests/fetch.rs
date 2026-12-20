@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use vidpipe_core::fakes::{FakeFetcher, FakeTransform, InMemoryStore};
 use vidpipe_core::{
-    Command, Event, FetchProgress, FetchReport, FetchRequest, FetchStep, InstalledTool, JobId,
-    JobStatus, Language, Pipeline, Stage, Tool, ToolsReport, Transform, VideoRef, run_fetch,
-    run_transform,
+    Banner, Command, Event, FetchErrorKind, FetchProgress, FetchReport, FetchRequest, FetchStep,
+    InstalledTool, JobId, JobStatus, Language, Pipeline, Stage, Tool, ToolsReport, ToolsRun,
+    Transform, VideoRef, run_fetch, run_transform,
 };
 
 const FIRST: &str = "https://www.tiktok.com/@owner/video/111";
@@ -425,6 +425,7 @@ fn a_failed_fetch_is_explained_and_the_queue_moves_on() {
     let mut fetcher = FakeFetcher::default();
     fetcher.fail(
         FIRST,
+        FetchErrorKind::ToolBroken,
         "ERROR: [TikTok] 111: Unable to extract webpage video data",
     );
     fetcher.succeed(SECOND, FakeFetcher::video("222", "two"));
@@ -452,7 +453,7 @@ fn retrying_a_failed_job_runs_its_failed_stage_again() {
     let store = InMemoryStore::default();
     let mut pipeline = open(&store);
     let mut fetcher = FakeFetcher::default();
-    fetcher.fail(FIRST, "network down");
+    fetcher.fail(FIRST, FetchErrorKind::Unknown, "disk full");
     paste(&mut pipeline, FIRST);
     let ready = tools_ready(&mut pipeline);
     drive(&mut pipeline, &mut fetcher, &mut [], ready);
@@ -494,4 +495,204 @@ fn a_stage_change_that_cant_be_saved_raises_an_alert() {
     assert_eq!(failure.title, "Couldn't save a Job's progress");
     assert_eq!(failure.details, "disk I/O error");
     assert!(events.contains(&Event::Failed(failure)));
+}
+
+const THIRD: &str = "https://www.tiktok.com/@owner/video/333";
+
+#[test]
+fn each_fetch_failure_category_has_its_own_title_cause_and_action() {
+    let cases = [
+        (
+            FetchErrorKind::ToolBroken,
+            "TikTok download failed",
+            "TikTok may have changed its site.",
+            "Update tools & retry",
+        ),
+        (
+            FetchErrorKind::Unavailable,
+            "This video isn't available",
+            "The video may be private or deleted, or TikTok may be blocking it.",
+            "Open the link in your browser to check it, then retry",
+        ),
+        (
+            FetchErrorKind::UnsupportedLink,
+            "vidpipe can't download this link",
+            "It doesn't lead to a single TikTok video. It may be a profile, a sound or a photo post.",
+            "Paste a link to a TikTok video instead",
+        ),
+        (
+            FetchErrorKind::Unknown,
+            "Couldn't fetch the video",
+            "Something unexpected went wrong while downloading it.",
+            "Retry. If it keeps happening, check Show details",
+        ),
+    ];
+    for (kind, title, cause, action) in cases {
+        let store = InMemoryStore::default();
+        let mut pipeline = open(&store);
+        let mut fetcher = FakeFetcher::default();
+        fetcher.fail(FIRST, kind, "raw yt-dlp output");
+        paste(&mut pipeline, FIRST);
+        let ready = tools_ready(&mut pipeline);
+        drive(&mut pipeline, &mut fetcher, &mut [], ready);
+
+        let job = &pipeline.read_model().queue[0];
+        assert_eq!(job.status, JobStatus::Failed, "{kind:?}");
+        let failure = job.failure.clone().unwrap();
+        assert_eq!(
+            (
+                failure.title.as_str(),
+                failure.cause.as_str(),
+                failure.action.as_str()
+            ),
+            (title, cause, action),
+            "{kind:?}"
+        );
+        assert_eq!(failure.details, "raw yt-dlp output");
+        assert_eq!(pipeline.read_model().alerts, vec![failure], "{kind:?}");
+    }
+}
+
+#[test]
+fn jobs_failing_the_same_way_share_one_banner() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store);
+    let mut fetcher = FakeFetcher::default();
+    fetcher.fail(FIRST, FetchErrorKind::ToolBroken, "Unable to extract 111");
+    fetcher.fail(SECOND, FetchErrorKind::Unavailable, "This video is private");
+    fetcher.fail(THIRD, FetchErrorKind::ToolBroken, "Unable to extract 333");
+    paste(&mut pipeline, &format!("{FIRST} {SECOND} {THIRD}"));
+    let ready = tools_ready(&mut pipeline);
+    drive(&mut pipeline, &mut fetcher, &mut [], ready);
+
+    let banners = pipeline.read_model().banners();
+    assert_eq!(banners.len(), 2);
+    let tool = &banners[0];
+    assert_eq!(tool.kind, Some(FetchErrorKind::ToolBroken));
+    assert_eq!(tool.jobs, vec![JobId(1), JobId(3)]);
+    assert_eq!(tool.title(), "TikTok download failed (2 Jobs)");
+    assert_eq!(tool.failure.action, "Update tools & retry");
+    let private = &banners[1];
+    assert_eq!(private.kind, Some(FetchErrorKind::Unavailable));
+    assert_eq!(private.jobs, vec![JobId(2)]);
+    assert_eq!(private.title(), "This video isn't available");
+
+    pipeline.execute(Command::RetryJob(JobId(2)));
+    let banners: Vec<Banner> = pipeline.read_model().banners();
+    assert_eq!(banners.len(), 1);
+    assert_eq!(banners[0].kind, Some(FetchErrorKind::ToolBroken));
+}
+
+#[test]
+fn update_tools_and_retry_updates_the_tools_then_fetches_the_affected_jobs_again() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store);
+    let mut fetcher = FakeFetcher::default();
+    fetcher.fail(FIRST, FetchErrorKind::ToolBroken, "Unable to extract 111");
+    fetcher.fail(SECOND, FetchErrorKind::Unavailable, "This video is private");
+    fetcher.fail(THIRD, FetchErrorKind::ToolBroken, "Unable to extract 333");
+    paste(&mut pipeline, &format!("{FIRST} {SECOND} {THIRD}"));
+    let ready = tools_ready(&mut pipeline);
+    drive(&mut pipeline, &mut fetcher, &mut [], ready);
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "one"));
+    fetcher.succeed(THIRD, FakeFetcher::video("333", "three"));
+
+    let pressed = pipeline.execute(Command::UpdateToolsAndRetry);
+    assert!(pressed.contains(&Event::ToolsRunRequested(ToolsRun::Update)));
+    assert_eq!(fetches(&pressed), vec![], "fetch waits for the update");
+    let updated = pipeline.execute(Command::RecordTools(ToolsReport::Finished));
+    drive(&mut pipeline, &mut fetcher, &mut [], updated);
+
+    let statuses: Vec<_> = pipeline
+        .read_model()
+        .queue
+        .iter()
+        .map(|j| j.status)
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            JobStatus::ReadyForReview,
+            JobStatus::Failed,
+            JobStatus::ReadyForReview
+        ]
+    );
+    assert_eq!(fetcher.fetched(), vec![FIRST, SECOND, THIRD, FIRST, THIRD]);
+}
+
+#[test]
+fn offline_jobs_wait_and_resume_by_themselves_when_the_connection_returns() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store);
+    let mut fetcher = FakeFetcher::default();
+    fetcher.fail(
+        FIRST,
+        FetchErrorKind::Offline,
+        "nodename nor servname provided",
+    );
+    fetcher.succeed(SECOND, FakeFetcher::video("222", "two"));
+    paste(&mut pipeline, &format!("{FIRST} {SECOND}"));
+    let ready = tools_ready(&mut pipeline);
+
+    let events = drive(&mut pipeline, &mut fetcher, &mut [], ready);
+
+    let model = pipeline.read_model();
+    assert!(model.offline);
+    assert!(events.contains(&Event::ConnectionLost));
+    assert_eq!(
+        fetcher.fetched(),
+        vec![FIRST],
+        "nothing else is fetched while offline"
+    );
+    let job = &model.queue[0];
+    assert_eq!(job.status, JobStatus::Waiting);
+    let failure = job.failure.clone().unwrap();
+    assert_eq!(failure.title, "You're offline");
+    assert_eq!(
+        failure.action,
+        "Check your internet connection. Waiting Jobs carry on by themselves when it's back"
+    );
+    assert_eq!(model.banners()[0].kind, Some(FetchErrorKind::Offline));
+
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "one"));
+    let restored = pipeline.execute(Command::ConnectionRestored);
+    drive(&mut pipeline, &mut fetcher, &mut [], restored);
+
+    let model = pipeline.read_model();
+    assert!(!model.offline);
+    assert!(model.banners().is_empty());
+    assert!(
+        model
+            .queue
+            .iter()
+            .all(|j| j.status == JobStatus::ReadyForReview)
+    );
+    assert_eq!(fetcher.fetched(), vec![FIRST, FIRST, SECOND]);
+}
+
+#[test]
+fn retrying_a_failed_transform_does_not_fetch_again() {
+    let store = InMemoryStore::default();
+    let mut pipeline = Pipeline::open(store.clone())
+        .unwrap()
+        .with_transforms(["Subtitles"]);
+    let mut fetcher = FakeFetcher::default();
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "hello"));
+    let mut transforms = [FakeTransform::new("Subtitles")];
+    transforms[0].fail_with("whisper crashed");
+    paste(&mut pipeline, FIRST);
+    let ready = tools_ready(&mut pipeline);
+    drive(&mut pipeline, &mut fetcher, &mut transforms, ready);
+    assert_eq!(pipeline.read_model().queue[0].stage, Stage::Transform(0));
+    assert_eq!(pipeline.read_model().queue[0].status, JobStatus::Failed);
+
+    transforms[0] = FakeTransform::new("Subtitles");
+    let retried = pipeline.execute(Command::RetryJob(JobId(1)));
+    drive(&mut pipeline, &mut fetcher, &mut transforms, retried);
+
+    assert_eq!(
+        pipeline.read_model().queue[0].status,
+        JobStatus::ReadyForReview
+    );
+    assert_eq!(fetcher.fetched(), vec![FIRST], "Fetch isn't redone");
 }

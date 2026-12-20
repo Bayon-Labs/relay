@@ -11,7 +11,13 @@ use gpui_component::input::Paste;
 use gpui_component::notification::Notification;
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_component::{ActiveTheme as _, IconName, StyledExt as _, WindowExt as _, h_flex, v_flex};
-use vidpipe_core::{Command, Event, Failure, Job, JobId, JobStatus, Pipeline, ReadModel};
+use std::time::Duration;
+
+use gpui_component::button::{Button, ButtonVariants as _};
+use vidpipe_core::{
+    Banner, Command, Event, Failure, FetchErrorKind, Job, JobId, JobStatus, Pipeline, ReadModel,
+};
+use vidpipe_fetcher_ytdlp::connection::is_online;
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_store_sqlite::SqliteStore;
 
@@ -121,6 +127,7 @@ impl Workspace {
             Event::ToolsRunRequested(run) => self.tools.clone().start(run, cx),
             Event::FetchRequested(request) => self.jobs.fetch(request, cx),
             Event::TransformRequested(request) => self.jobs.transform(request, cx),
+            Event::ConnectionLost => watch_connection(cx),
             _ => {}
         }
     }
@@ -189,9 +196,16 @@ impl Workspace {
             (_, Some(_)) => placeholder("Nothing here yet.", cx),
             (_, None) => placeholder("vidpipe couldn't start. See the log below.", cx),
         };
-        panel(self.section.label(), body, cx)
+        let banners = match (self.section, model) {
+            (Section::Queue, Some(model)) => model.banners(),
+            _ => Vec::new(),
+        };
+        v_flex()
             .flex_1()
             .min_w_0()
+            .h_full()
+            .children(banners.iter().map(|b| render_banner(b, cx)))
+            .child(panel(self.section.label(), body, cx).flex_1())
             .into_any_element()
     }
 
@@ -335,8 +349,80 @@ fn placeholder(text: &'static str, cx: &Context<Workspace>) -> AnyElement {
         .into_any_element()
 }
 
+/// Checks the connection every few seconds until it's back, then tells the
+/// pipeline so waiting Jobs carry on.
+fn watch_connection(cx: &mut Context<Workspace>) {
+    cx.spawn(async move |workspace, cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            if cx.background_executor().spawn(async { is_online() }).await {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.send(Command::ConnectionRestored, cx)
+                });
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// A banner across the top of the Queue for every Job that failed one way,
+/// with its primary action.
+fn render_banner(banner: &Banner, cx: &Context<Workspace>) -> AnyElement {
+    let id = banner.jobs[0].0;
+    let button = match banner.kind {
+        Some(FetchErrorKind::Offline) => None,
+        Some(FetchErrorKind::ToolBroken) => Some(
+            Button::new(("banner-action", id))
+                .danger()
+                .label("Update tools & retry")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.send(Command::UpdateToolsAndRetry, cx)
+                })),
+        ),
+        _ => {
+            let jobs = banner.jobs.clone();
+            Some(
+                Button::new(("banner-action", id))
+                    .label("Retry")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        for &job in &jobs {
+                            this.send(Command::RetryJob(job), cx);
+                        }
+                    })),
+            )
+        }
+    };
+    h_flex()
+        .justify_between()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(cx.theme().danger)
+        .bg(cx.theme().danger.opacity(0.12))
+        .child(
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(cx.theme().danger)
+                        .child(banner.title()),
+                )
+                .child(div().text_xs().child(format!(
+                    "{} {}.",
+                    banner.failure.cause, banner.failure.action
+                ))),
+        )
+        .children(button)
+        .into_any_element()
+}
+
 fn render_job(job: &Job, shown: bool, cx: &Context<Workspace>) -> AnyElement {
     let id = job.id;
+    let failed = job.status == JobStatus::Failed;
     h_flex()
         .id(("job", job.id.0))
         .justify_between()
@@ -347,6 +433,11 @@ fn render_job(job: &Job, shown: bool, cx: &Context<Workspace>) -> AnyElement {
             cx.theme().accent
         } else {
             cx.theme().muted
+        })
+        .when(failed, |this| {
+            this.border_l_4()
+                .border_color(cx.theme().danger)
+                .bg(cx.theme().danger.opacity(0.12))
         })
         .cursor_pointer()
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -367,7 +458,7 @@ fn render_job(job: &Job, shown: bool, cx: &Context<Workspace>) -> AnyElement {
         .child(
             div()
                 .text_xs()
-                .text_color(if job.status == JobStatus::Failed {
+                .text_color(if failed {
                     cx.theme().danger
                 } else {
                     cx.theme().muted_foreground

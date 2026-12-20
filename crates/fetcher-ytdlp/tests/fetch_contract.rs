@@ -10,12 +10,19 @@
 //!   listed from the build container).
 //! - `progress_stdout.txt`: recorded yt-dlp stdout with vidpipe's progress
 //!   template, from a local download.
+//! - `errors/*_recorded.txt`: yt-dlp 2026.12.12 stderr from real failed
+//!   fetches (a made-up video ID, and a link that isn't a URL).
+//! - `errors/*_handbuilt.txt`: errors that can't be triggered from the build
+//!   container (offline, a broken extractor, private videos), worded as
+//!   yt-dlp's source raises them.
 
 use std::path::Path;
 use std::time::Duration;
 
-use vidpipe_core::{FetchProgress, Fetcher, Language};
-use vidpipe_fetcher_ytdlp::fetch::{FORMAT, VideoMetadata, YtDlpFetcher, parse_progress};
+use vidpipe_core::{FetchErrorKind, FetchProgress, Fetcher, Language};
+use vidpipe_fetcher_ytdlp::fetch::{
+    FORMAT, VideoMetadata, YtDlpFetcher, classify_error, parse_progress,
+};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(
@@ -250,4 +257,70 @@ printf 'not really a video' > "$file"
 
         assert!(error.details.contains("yt-dlp"), "{}", error.details);
     }
+}
+
+#[test]
+fn yt_dlp_error_outputs_map_to_their_fetch_failure_categories() {
+    let cases = [
+        (
+            "unavailable_ip_blocked_recorded.txt",
+            FetchErrorKind::Unavailable,
+        ),
+        (
+            "unavailable_private_handbuilt.txt",
+            FetchErrorKind::Unavailable,
+        ),
+        (
+            "unavailable_status_handbuilt.txt",
+            FetchErrorKind::Unavailable,
+        ),
+        (
+            "unsupported_not_a_url_recorded.txt",
+            FetchErrorKind::UnsupportedLink,
+        ),
+        (
+            "unsupported_url_handbuilt.txt",
+            FetchErrorKind::UnsupportedLink,
+        ),
+        ("offline_dns_macos_handbuilt.txt", FetchErrorKind::Offline),
+        (
+            "offline_network_down_handbuilt.txt",
+            FetchErrorKind::Offline,
+        ),
+        (
+            "offline_mid_download_handbuilt.txt",
+            FetchErrorKind::Offline,
+        ),
+        (
+            "tool_broken_extract_handbuilt.txt",
+            FetchErrorKind::ToolBroken,
+        ),
+        (
+            "tool_broken_format_handbuilt.txt",
+            FetchErrorKind::ToolBroken,
+        ),
+        ("unknown_disk_full_handbuilt.txt", FetchErrorKind::Unknown),
+    ];
+    for (name, kind) in cases {
+        let output = fixture(&format!("errors/{name}"));
+        assert_eq!(classify_error(&output), kind, "{name}");
+    }
+}
+
+#[test]
+fn a_yt_dlp_that_wont_run_is_a_broken_tool_with_the_raw_error_kept() {
+    let mut fetcher = YtDlpFetcher::new(
+        "/nonexistent/yt-dlp",
+        "/nonexistent/ffmpeg",
+        std::env::temp_dir().join("vidpipe-contract-missing-tool"),
+    );
+    let error = fetcher
+        .fetch("https://www.tiktok.com/@owner/video/111", &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.kind, FetchErrorKind::ToolBroken);
+    assert!(
+        error.details.contains("/nonexistent/yt-dlp"),
+        "{}",
+        error.details
+    );
 }

@@ -1,4 +1,4 @@
-use crate::fetch::FetchError;
+use crate::fetch::{FetchError, FetchErrorKind};
 use crate::tools::{FailedStep, Tool, ToolsError, ToolsErrorKind};
 use crate::transform::TransformError;
 use crate::{PublisherError, PublisherErrorKind, SecretsError, StoreError};
@@ -48,16 +48,23 @@ impl Failure {
         }
     }
 
-    /// A Fetch failed. Ticket #5 splits this into categories.
+    /// A Fetch failed, in plain language by category.
     pub(crate) fn fetch_failed(error: FetchError) -> Self {
+        let (title, cause, action) = fetch_message(error.kind);
         Self {
-            title: "TikTok download failed".into(),
-            cause: "TikTok may have changed its site, or the video may be private, \
-                    deleted or unavailable, or your internet connection may be down."
-                .into(),
-            action: "Update tools, then retry".into(),
+            title: title.into(),
+            cause: cause.into(),
+            action: action.into(),
             details: error.details,
         }
+    }
+
+    /// The Fetch failure category this is, if it is one.
+    pub(crate) fn fetch_kind(&self) -> Option<FetchErrorKind> {
+        FetchErrorKind::ALL.into_iter().find(|&kind| {
+            let (title, cause, action) = fetch_message(kind);
+            self.title == title && self.cause == cause && self.action == action
+        })
     }
 
     pub(crate) fn transform_failed(name: &str, error: TransformError) -> Self {
@@ -290,5 +297,37 @@ impl Failure {
             action: "Unlock your Keychain, allow vidpipe access, then disconnect again".into(),
             details: error.details,
         }
+    }
+}
+
+/// Each Fetch failure category's title, likely cause and primary action.
+fn fetch_message(kind: FetchErrorKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        FetchErrorKind::ToolBroken => (
+            "TikTok download failed",
+            "TikTok may have changed its site.",
+            "Update tools & retry",
+        ),
+        FetchErrorKind::Unavailable => (
+            "This video isn't available",
+            "The video may be private or deleted, or TikTok may be blocking it.",
+            "Open the link in your browser to check it, then retry",
+        ),
+        FetchErrorKind::Offline => (
+            "You're offline",
+            "vidpipe couldn't reach TikTok. Your internet connection may be down.",
+            "Check your internet connection. Waiting Jobs carry on by themselves when it's back",
+        ),
+        FetchErrorKind::UnsupportedLink => (
+            "vidpipe can't download this link",
+            "It doesn't lead to a single TikTok video. It may be a profile, a sound or a \
+             photo post.",
+            "Paste a link to a TikTok video instead",
+        ),
+        FetchErrorKind::Unknown => (
+            "Couldn't fetch the video",
+            "Something unexpected went wrong while downloading it.",
+            "Retry. If it keeps happening, check Show details",
+        ),
     }
 }

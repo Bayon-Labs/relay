@@ -61,16 +61,44 @@ pub struct FetchedVideo {
     pub poster: Option<PathBuf>,
 }
 
-/// A Fetch failure, carrying the raw error for "Show details". The core turns
-/// it into a plain-language [`crate::Failure`].
+/// Why a Fetch failed, as far as the Fetcher can tell from the tool's output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FetchErrorKind {
+    /// The download tool broke, usually because TikTok changed its site.
+    /// Updating the tools fixes it.
+    ToolBroken,
+    /// The video is private, deleted or blocked.
+    Unavailable,
+    /// TikTok couldn't be reached: the connection is down.
+    Offline,
+    /// The link doesn't lead to a single TikTok video.
+    UnsupportedLink,
+    /// Anything else.
+    Unknown,
+}
+
+impl FetchErrorKind {
+    pub const ALL: [FetchErrorKind; 5] = [
+        FetchErrorKind::ToolBroken,
+        FetchErrorKind::Unavailable,
+        FetchErrorKind::Offline,
+        FetchErrorKind::UnsupportedLink,
+        FetchErrorKind::Unknown,
+    ];
+}
+
+/// A Fetch failure: its category, and the raw error for "Show details". The
+/// core turns it into a plain-language [`crate::Failure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchError {
+    pub kind: FetchErrorKind,
     pub details: String,
 }
 
 impl FetchError {
-    pub fn new(details: impl Into<String>) -> Self {
+    pub fn new(kind: FetchErrorKind, details: impl Into<String>) -> Self {
         Self {
+            kind,
             details: details.into(),
         }
     }

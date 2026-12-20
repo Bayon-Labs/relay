@@ -95,6 +95,7 @@ pub fn stage_and_status(job: &Job) -> String {
         Stage::Review => "Review".to_owned(),
     };
     let status = match (job.stage, job.status) {
+        (_, JobStatus::Waiting) if job.failure.is_some() => "Waiting for connection".to_owned(),
         (_, JobStatus::Waiting) => "Waiting".to_owned(),
         (Stage::Fetch, JobStatus::Running) => match job.download.and_then(|d| d.percent()) {
             Some(percent) => format!("Downloading {percent}%"),
