@@ -13,3 +13,32 @@ The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready
 ### Domain docs
 
 Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+## Development
+
+Rust workspace (toolchain pinned in `rust-toolchain.toml`; GPUI needs a recent stable):
+
+```
+crates/
+  core/          vidpipe-core: pipeline core. All domain behaviour, no UI, no GPUI.
+                 Commands in (`Pipeline::execute`), read model + events out.
+                 Talks to the world only through port traits (`Store`, ...);
+                 in-memory fakes live in `vidpipe_core::fakes`.
+  store-sqlite/  vidpipe-store-sqlite: SQLite adapter for the `Store` port.
+  app/           vidpipe-app: thin GPUI app (binary `vidpipe`). Renders the read model,
+                 sends commands. No domain logic.
+```
+
+Later adapters go in sibling crates named after their port: `crates/fetcher-ytdlp`
+(yt-dlp/ffmpeg and the tools manager), `crates/publisher-facebook` (Graph API),
+`crates/secrets-keychain` (macOS Keychain). Each implements a trait defined in `core`.
+
+- Typecheck: `cargo check --workspace`
+- Test everything: `cargo test --workspace`
+- One test file: `cargo test -p vidpipe-core --test add_links`
+- Lint: `cargo clippy --workspace --all-targets` and `cargo fmt --all`
+- Run the app (macOS): `cargo run -p vidpipe-app`
+
+Tests drive the core's public API against fakes; adapters get contract tests
+(`crates/store-sqlite/tests/`). GPUI views aren't unit-tested.
+On Linux, building the app crate needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`.

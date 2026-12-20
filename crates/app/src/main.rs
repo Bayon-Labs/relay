@@ -1,0 +1,71 @@
+//! vidpipe's GPUI app. It renders the pipeline core's read model and sends it
+//! commands; all domain behaviour lives in `vidpipe-core`.
+
+mod menus;
+mod workspace;
+
+use std::path::PathBuf;
+
+use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui_component::{Root, Theme};
+use vidpipe_core::{Failure, Pipeline};
+use vidpipe_store_sqlite::SqliteStore;
+
+use crate::workspace::Workspace;
+
+fn main() {
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(|cx: &mut App| {
+            gpui_component::init(cx);
+            menus::install(cx);
+            cx.activate(true);
+
+            let pipeline = open_pipeline();
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.), px(800.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(960.), px(600.))),
+                ..Default::default()
+            };
+            cx.open_window(options, |window, cx| {
+                // Follow the system's light or dark mode, now and when it changes.
+                Theme::sync_system_appearance(Some(window), cx);
+                window
+                    .observe_window_appearance(|window, cx| {
+                        Theme::sync_system_appearance(Some(window), cx)
+                    })
+                    .detach();
+                let workspace = cx.new(|cx| Workspace::new(pipeline, window, cx));
+                cx.new(|cx| Root::new(workspace, window, cx))
+            })
+            .detach_and_log_err(cx);
+            // vidpipe has one window; closing it quits.
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+        });
+}
+
+/// Opens the core on the saved Queue in the app's support directory.
+fn open_pipeline() -> Result<Pipeline<SqliteStore>, Failure> {
+    let path = database_path();
+    let store = SqliteStore::open(&path).map_err(|error| Failure {
+        title: "Couldn't open vidpipe's saved data".into(),
+        cause: format!("The database at {} couldn't be opened.", path.display()),
+        action: "Quit and reopen vidpipe".into(),
+        details: error.details,
+    })?;
+    Pipeline::open(store)
+}
+
+/// `~/Library/Application Support/vidpipe/vidpipe.sqlite3` on macOS.
+fn database_path() -> PathBuf {
+    let dir = dirs::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("vidpipe");
+    // If this fails, opening the database fails too and says why.
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("vidpipe.sqlite3")
+}
