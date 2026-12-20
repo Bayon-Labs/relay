@@ -51,3 +51,15 @@ _Avoid_: Series, episode (when meaning ordinary videos)
 **History**:
 The record of every finished **Job**, used to show past posts and to warn about duplicates on the same **Page**.
 _Avoid_: Log, archive
+
+**Library**:
+The local folder holding the original downloaded videos, kept after publishing, with a size cap set by the **Owner**.
+_Avoid_: Cache, downloads
+
+**Stage**:
+One step of a **Job**: Fetch, then any **Transforms**, then **Review**, then Publish.
+_Avoid_: Phase, step
+
+**Transform**:
+A **Stage** that changes the video between Fetch and **Review**, such as a future dub. v1 has none.
+_Avoid_: Filter, plugin, processor
