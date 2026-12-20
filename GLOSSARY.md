@@ -47,3 +47,7 @@ _Avoid_: Main page, primary page
 **Short Drama**:
 TikTok's separate episode format for drama series. It's not supported yet and is planned as its own feature.
 _Avoid_: Series, episode (when meaning ordinary videos)
+
+**History**:
+The record of every finished **Job**, used to show past posts and to warn about duplicates on the same **Page**.
+_Avoid_: Log, archive
