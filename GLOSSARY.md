@@ -61,7 +61,7 @@ One step of a **Job**: Fetch, then any **Transforms**, then **Review**, then Pub
 _Avoid_: Phase, step
 
 **Transform**:
-A **Stage** between Fetch and **Review** that adapts the video or its **Description** for the **Page**'s Khmer-speaking audience, such as a dub or a translation.
+A **Stage** between Fetch and **Review** that adapts the video, its **Description** or its **Cover** for the **Page**'s Khmer-speaking audience, such as a dub or a translation.
 _Avoid_: Filter, plugin, processor
 
 **Engine**:
@@ -75,3 +75,7 @@ _Avoid_: Offline model, LLM (when meaning any engine)
 **CLI Agent**:
 A command-line AI agent the **Owner** already uses, such as Claude Code, run in the background as an **Engine**.
 _Avoid_: Cloud model, API
+
+**Cover**:
+The still image shown for a **Reel** or **Page Video** before it plays. Facebook picks it for now; a future **Transform** will design it.
+_Avoid_: Thumbnail, poster
