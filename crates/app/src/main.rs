@@ -10,9 +10,10 @@ use std::path::PathBuf;
 
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme};
-use vidpipe_core::{Failure, Pipeline, Transform};
+use vidpipe_core::{Failure, Pipeline, Tool, Transform};
 use vidpipe_fetcher_ytdlp::fetch::YtDlpFetcher;
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
+use vidpipe_library_fs::DiskLibrary;
 use vidpipe_publisher_facebook::GraphPublisher;
 use vidpipe_secrets_keychain::KeychainSecrets;
 use vidpipe_store_sqlite::SqliteStore;
@@ -32,14 +33,25 @@ fn main() {
             // None in v1.
             let transforms: Vec<Box<dyn Transform>> = Vec::new();
             let names: Vec<String> = transforms.iter().map(|t| t.name().to_owned()).collect();
-            let pipeline = open_pipeline().map(|p| p.with_transforms(names));
+            let pipeline = open_pipeline().map(|p| {
+                p.with_transforms(names)
+                    .with_library(DiskLibrary::new(), library_dir())
+            });
             let tools = ManagedTools::new(support_dir());
-            let fetcher = YtDlpFetcher::with_tools(&tools, library_dir());
+            let library = pipeline
+                .as_ref()
+                .map(|p| p.read_model().library.folder.clone())
+                .unwrap_or_else(|_| library_dir());
+            let fetcher = YtDlpFetcher::with_tools(&tools, library);
+            let (yt_dlp, ffmpeg) = (tools.path(Tool::YtDlp), tools.path(Tool::Ffmpeg));
             let jobs = JobWorker::new(
                 Box::new(fetcher),
                 transforms,
                 Box::new(GraphPublisher::new()),
-            );
+            )
+            .with_fetcher_for(move |folder| {
+                Box::new(YtDlpFetcher::new(yt_dlp.clone(), ffmpeg.clone(), folder))
+            });
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -95,7 +107,8 @@ fn support_dir() -> PathBuf {
     dir
 }
 
-/// The Library: `~/Movies/vidpipe` on macOS. Choosing it is a later ticket.
+/// The default Library: `~/Movies/vidpipe` on macOS. The Owner can choose
+/// another in Settings > Library.
 fn library_dir() -> PathBuf {
     dirs::video_dir()
         .map(|dir| dir.join("vidpipe"))

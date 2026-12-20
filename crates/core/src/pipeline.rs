@@ -1,5 +1,6 @@
 use crate::facebook::{Facebook, publishable_page};
 use crate::fetch::{FetchErrorKind, FetchReport, FetchRequest, FetchStep, FetchedVideo};
+use crate::library::{Library, LibraryFiles, LibraryModel};
 use crate::link::{FoundLink, find_links};
 use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
@@ -62,6 +63,20 @@ pub enum Command {
     RecordPublish(PublishReport),
     /// The Owner clicked a published Job's post link.
     OpenPost(JobId),
+    /// Measure the Library against its cap: on launch. (The core also checks
+    /// after each Fetch.)
+    CheckLibrary,
+    /// The Owner chose a new Library folder. New videos are fetched there;
+    /// files already fetched stay where they are.
+    SetLibraryFolder { folder: std::path::PathBuf },
+    /// The Owner chose the Library's size cap, in bytes.
+    SetLibraryCap { bytes: u64 },
+    /// The Owner pressed Clean up: work out what to delete, for them to confirm.
+    CleanUpLibrary,
+    /// The Owner confirmed the cleanup in the read model.
+    ConfirmCleanup,
+    /// The Owner cancelled the cleanup.
+    CancelCleanup,
 }
 
 /// What changed after a [`Command`].
@@ -103,6 +118,12 @@ pub enum Event {
     PublishRequested(PublishRequest),
     /// A Job is published and written to History.
     Published(JobId),
+    /// The Library's usage, cap or cleanup changed.
+    LibraryChanged,
+    /// The Owner chose a new Library folder: the app should fetch into it.
+    LibraryFolderChanged(std::path::PathBuf),
+    /// The Library has just gone over its size cap; an alert says so.
+    LibraryOverCap,
 }
 
 /// A snapshot of everything the app renders.
@@ -122,6 +143,8 @@ pub struct ReadModel {
     pub offline: bool,
     /// Every finished Job, oldest first.
     pub history: Vec<HistoryEntry>,
+    /// The Library folder, its size cap and usage, and any pending cleanup.
+    pub library: LibraryModel,
 }
 
 impl ReadModel {
@@ -189,6 +212,7 @@ pub struct Pipeline<S: Store> {
     /// The names of the Transforms each Job runs between Fetch and Review,
     /// in order. Empty in v1.
     transforms: Vec<String>,
+    library: Option<Library>,
 }
 
 impl<S: Store> Pipeline<S> {
@@ -222,10 +246,12 @@ impl<S: Store> Pipeline<S> {
                 facebook: FacebookModel::default(),
                 offline: false,
                 history,
+                library: LibraryModel::default(),
             },
             next_id,
             facebook: None,
             transforms: Vec::new(),
+            library: None,
         })
     }
 
@@ -242,6 +268,23 @@ impl<S: Store> Pipeline<S> {
             &mut self.model,
         );
         self.facebook = Some(facebook);
+        self
+    }
+
+    /// Gives the pipeline its Library file store, restoring the saved folder
+    /// and size cap, or `default_folder` and the default cap.
+    pub fn with_library(
+        mut self,
+        files: impl LibraryFiles + 'static,
+        default_folder: std::path::PathBuf,
+    ) -> Self {
+        let library = Library::attach(
+            Box::new(files),
+            default_folder,
+            &mut self.store,
+            &mut self.model,
+        );
+        self.library = Some(library);
         self
     }
 
@@ -317,6 +360,30 @@ impl<S: Store> Pipeline<S> {
                 })
                 .into_iter()
                 .collect(),
+            Command::CheckLibrary => self.on_library(|lib, _, model| lib.check(model)),
+            Command::SetLibraryFolder { folder } => {
+                self.on_library(|lib, store, model| lib.set_folder(folder, store, model))
+            }
+            Command::SetLibraryCap { bytes } => {
+                self.on_library(|lib, store, model| lib.set_cap(bytes, store, model))
+            }
+            Command::CleanUpLibrary => self.on_library(|lib, _, model| lib.plan_cleanup(model)),
+            Command::ConfirmCleanup => self.on_library(|lib, _, model| lib.confirm_cleanup(model)),
+            Command::CancelCleanup => {
+                self.model.library.cleanup = None;
+                vec![Event::LibraryChanged]
+            }
+        }
+    }
+
+    /// Runs a Library command; without a Library attached, does nothing.
+    fn on_library(
+        &mut self,
+        run: impl FnOnce(&mut Library, &mut dyn Store, &mut ReadModel) -> Vec<Event>,
+    ) -> Vec<Event> {
+        match &mut self.library {
+            Some(library) => run(library, &mut self.store, &mut self.model),
+            None => Vec::new(),
         }
     }
 
@@ -453,7 +520,9 @@ impl<S: Store> Pipeline<S> {
                 let job = &mut self.model.queue[index];
                 job.video = VideoRef::VideoId(video.video_id.clone());
                 job.info = Some(video_info(video));
-                self.advance(index)
+                let mut events = self.advance(index);
+                events.extend(self.on_library(|lib, _, model| lib.check(model)));
+                events
             }
             FetchStep::Failed(error) if error.kind == FetchErrorKind::Offline => {
                 self.wait_for_connection(index, Failure::fetch_failed(error))

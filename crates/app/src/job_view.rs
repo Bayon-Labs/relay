@@ -1,6 +1,7 @@
 //! The background tasks that fetch, transform and publish Jobs when the core
 //! asks, the Job's line in the bottom Progress panel, and the Review details.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
@@ -23,6 +24,9 @@ use vidpipe_core::{
 
 use crate::workspace::Workspace;
 
+/// Makes a fetcher that saves into a given Library folder.
+type FetcherFor = dyn Fn(PathBuf) -> Box<dyn Fetcher>;
+
 /// Runs fetches, Transforms and publishes off the UI thread. Clones share
 /// the workers.
 #[derive(Clone)]
@@ -30,6 +34,8 @@ pub struct JobWorker {
     fetcher: Arc<Mutex<Box<dyn Fetcher>>>,
     transforms: Arc<Vec<Mutex<Box<dyn Transform>>>>,
     publisher: Arc<Mutex<Box<dyn Publisher>>>,
+    /// Makes a fetcher that saves into a given Library folder.
+    fetcher_for: Option<Arc<FetcherFor>>,
 }
 
 impl JobWorker {
@@ -42,6 +48,24 @@ impl JobWorker {
             fetcher: Arc::new(Mutex::new(fetcher)),
             transforms: Arc::new(transforms.into_iter().map(Mutex::new).collect()),
             publisher: Arc::new(Mutex::new(publisher)),
+            fetcher_for: None,
+        }
+    }
+
+    /// How to make a fetcher for a new Library folder.
+    pub fn with_fetcher_for(
+        mut self,
+        make: impl Fn(PathBuf) -> Box<dyn Fetcher> + 'static,
+    ) -> Self {
+        self.fetcher_for = Some(Arc::new(make));
+        self
+    }
+
+    /// Later fetches save into `folder`. A fetch already running finishes
+    /// where it started.
+    pub fn move_library(&mut self, folder: PathBuf) {
+        if let Some(make) = &self.fetcher_for {
+            self.fetcher = Arc::new(Mutex::new(make(folder)));
         }
     }
 

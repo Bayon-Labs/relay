@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use vidpipe_core::{
-    FacebookAccount, FacebookRecord, Failure, HistoryEntry, Job, JobId, JobStatus, Language, Page,
-    PageAvailability, PageId, PostType, PublishedPost, Stage, Store, StoreError, VideoInfo,
-    VideoRef,
+    FacebookAccount, FacebookRecord, Failure, HistoryEntry, Job, JobId, JobStatus, Language,
+    LibrarySettings, Page, PageAvailability, PageId, PostType, PublishedPost, Stage, Store,
+    StoreError, VideoInfo, VideoRef,
 };
 
 /// Schema migrations, applied in order. Index + 1 is the `user_version`.
@@ -70,6 +70,12 @@ const MIGRATIONS: &[&str] = &[
         post_video_id TEXT    NOT NULL,
         post_link     TEXT    NOT NULL,
         published_ms  INTEGER NOT NULL
+     );",
+    // 5, Library size cap (#12): the Library folder and its cap in bytes.
+    "CREATE TABLE library (
+        id        INTEGER PRIMARY KEY CHECK (id = 1),
+        folder    TEXT    NOT NULL,
+        cap_bytes INTEGER NOT NULL
      );",
 ];
 
@@ -266,6 +272,32 @@ impl Store for SqliteStore {
             }
         }
         tx.commit().map_err(raw)
+    }
+
+    fn load_library(&mut self) -> Result<Option<LibrarySettings>, StoreError> {
+        self.conn
+            .query_row("SELECT folder, cap_bytes FROM library", [], |row| {
+                Ok(LibrarySettings {
+                    folder: PathBuf::from(row.get::<_, String>(0)?),
+                    cap: row.get::<_, i64>(1)? as u64,
+                })
+            })
+            .optional()
+            .map_err(raw)
+    }
+
+    fn save_library(&mut self, settings: &LibrarySettings) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO library (id, folder, cap_bytes) VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET folder = ?1, cap_bytes = ?2",
+                params![
+                    settings.folder.to_string_lossy(),
+                    settings.cap.min(i64::MAX as u64) as i64
+                ],
+            )
+            .map_err(raw)?;
+        Ok(())
     }
 
     fn load_facebook(&mut self) -> Result<FacebookRecord, StoreError> {

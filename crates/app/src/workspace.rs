@@ -30,6 +30,7 @@ use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_setting
 
 mod facebook_settings;
 mod history_view;
+mod library_settings;
 
 use facebook_settings::FacebookSettings;
 use history_view::HistoryView;
@@ -116,6 +117,8 @@ impl Workspace {
         };
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
+        // Measure the Library against its size cap on every launch.
+        this.send(Command::CheckLibrary, cx);
         this
     }
 
@@ -140,6 +143,7 @@ impl Workspace {
             Event::ConnectionLost => watch_connection(cx),
             Event::PublishRequested(request) => self.jobs.publish(request, cx),
             Event::OpenBrowser { url } => cx.open_url(&url),
+            Event::LibraryFolderChanged(folder) => self.jobs.move_library(folder),
             _ => {}
         }
     }
@@ -204,6 +208,10 @@ impl Workspace {
                 .overflow_y_scroll()
                 .gap_6()
                 .child(self.render_facebook_settings(&model.facebook, cx))
+                .child(library_settings::render_library_settings(
+                    &model.library,
+                    cx,
+                ))
                 .child(render_tools_settings(&model.tools, cx))
                 .into_any_element(),
             (_, Some(_)) => placeholder("Nothing here yet.", cx),
@@ -217,6 +225,7 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
+            .children(model.and_then(|m| library_settings::render_library_banner(&m.library, cx)))
             .children(banners.iter().map(|b| render_banner(b, cx)))
             .child(panel(self.section.label(), body, cx).flex_1())
             .into_any_element()

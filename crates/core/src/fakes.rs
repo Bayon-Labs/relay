@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use crate::{
     Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
-    FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, ListedPage,
-    LoginRequest, PageId, PageToken, PostedVideo, Publisher, PublisherError, PublisherErrorKind,
-    SecretKey, Secrets, SecretsError, Store, StoreError, Tool, ToolsError, ToolsErrorKind,
-    ToolsManager, Transform, TransformError, TransformInput, TransformOutput, TransformProgress,
-    UploadProgress, UploadSession, UserToken, VideoUploader,
+    FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, LibraryError,
+    LibraryFiles, LibrarySettings, ListedPage, LoginRequest, PageId, PageToken, PostedVideo,
+    Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError, Store,
+    StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager, Transform, TransformError,
+    TransformInput, TransformOutput, TransformProgress, UploadProgress, UploadSession, UserToken,
+    VideoUploader,
 };
 
 /// A [`Store`] that keeps the Queue in memory.
@@ -28,6 +29,7 @@ struct State {
     queue: Vec<Job>,
     facebook: FacebookRecord,
     history: Vec<HistoryEntry>,
+    library: Option<LibrarySettings>,
     read_error: Option<String>,
     write_error: Option<String>,
 }
@@ -110,6 +112,23 @@ impl Store for InMemoryStore {
             return Err(StoreError::new(details.clone()));
         }
         state.history.push(entry.clone());
+        Ok(())
+    }
+
+    fn load_library(&mut self) -> Result<Option<LibrarySettings>, StoreError> {
+        let state = self.state.lock().unwrap();
+        if let Some(details) = &state.read_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        Ok(state.library.clone())
+    }
+
+    fn save_library(&mut self, settings: &LibrarySettings) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.write_error {
+            return Err(StoreError::new(details.clone()));
+        }
+        state.library = Some(settings.clone());
         Ok(())
     }
 }
@@ -710,5 +729,72 @@ impl Transform for FakeTransform {
             file: None,
             description: Some(format!("{} [{}]", input.description, self.name)),
         })
+    }
+}
+
+/// A [`LibraryFiles`] port over an in-memory file list: path to size.
+///
+/// Clones share the same files, so a test can check what was deleted.
+#[derive(Debug, Default, Clone)]
+pub struct FakeLibraryFiles {
+    state: Arc<Mutex<LibraryState>>,
+}
+
+#[derive(Debug, Default)]
+struct LibraryState {
+    files: BTreeMap<PathBuf, u64>,
+    deleted: Vec<PathBuf>,
+    delete_error: Option<String>,
+}
+
+impl FakeLibraryFiles {
+    /// Puts a file of `size` bytes at `path`.
+    pub fn add(&self, path: &Path, size: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .insert(path.to_owned(), size);
+    }
+
+    pub fn exists(&self, path: &Path) -> bool {
+        self.state.lock().unwrap().files.contains_key(path)
+    }
+
+    /// Every file deleted so far, in order.
+    pub fn deleted(&self) -> Vec<PathBuf> {
+        self.state.lock().unwrap().deleted.clone()
+    }
+
+    /// Makes every later delete fail with this raw error.
+    pub fn fail_deletes_with(&self, details: &str) {
+        self.state.lock().unwrap().delete_error = Some(details.to_owned());
+    }
+}
+
+impl LibraryFiles for FakeLibraryFiles {
+    fn usage(&mut self, folder: &Path) -> Result<u64, LibraryError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .files
+            .iter()
+            .filter(|(path, _)| path.starts_with(folder))
+            .map(|(_, size)| size)
+            .sum())
+    }
+
+    fn size(&mut self, file: &Path) -> Option<u64> {
+        self.state.lock().unwrap().files.get(file).copied()
+    }
+
+    fn delete(&mut self, file: &Path) -> Result<(), LibraryError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(details) = &state.delete_error {
+            return Err(LibraryError::new(details.clone()));
+        }
+        if state.files.remove(file).is_some() {
+            state.deleted.push(file.to_owned());
+        }
+        Ok(())
     }
 }

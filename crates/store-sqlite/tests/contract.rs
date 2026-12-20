@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use vidpipe_core::{Failure, Job, JobId, JobStatus, Language, Stage, Store, VideoInfo, VideoRef};
+use vidpipe_core::{
+    Failure, Job, JobId, JobStatus, Language, LibrarySettings, Stage, Store, VideoInfo, VideoRef,
+};
 use vidpipe_store_sqlite::SqliteStore;
 
 fn job(id: u64, video: VideoRef, url: &str) -> Job {
@@ -238,5 +240,36 @@ fn a_database_from_before_fetch_opens_with_its_queue_intact() {
             VideoRef::VideoId("9".into()),
             "https://www.tiktok.com/@a/video/9"
         )]
+    );
+}
+
+#[test]
+fn library_settings_are_empty_until_saved_and_survive_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vidpipe.sqlite3");
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.load_library().unwrap(), None);
+        store
+            .save_library(&LibrarySettings {
+                folder: PathBuf::from("/Movies/vidpipe"),
+                cap: 10_000_000_000,
+            })
+            .unwrap();
+        store
+            .save_library(&LibrarySettings {
+                folder: PathBuf::from("/Volumes/Big/vidpipe"),
+                cap: 20_000_000_000,
+            })
+            .unwrap();
+    }
+    let mut reopened = SqliteStore::open(&path).unwrap();
+
+    assert_eq!(
+        reopened.load_library().unwrap(),
+        Some(LibrarySettings {
+            folder: PathBuf::from("/Volumes/Big/vidpipe"),
+            cap: 20_000_000_000,
+        })
     );
 }

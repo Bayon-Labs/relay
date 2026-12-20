@@ -6699,6 +6699,7 @@ dependencies = [
  "jiff 1.1.1",
  "vidpipe-core",
  "vidpipe-fetcher-ytdlp",
+ "vidpipe-library-fs",
  "vidpipe-publisher-facebook",
  "vidpipe-secrets-keychain",
  "vidpipe-store-sqlite",
@@ -6725,6 +6726,14 @@ dependencies = [
  "ureq",
  "vidpipe-core",
  "zip",
+]
+
+[[package]]
+name = "vidpipe-library-fs"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "vidpipe-core",
 ]
 
 [[package]]

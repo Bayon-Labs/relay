@@ -11,6 +11,7 @@ pub mod fakes;
 mod fetch;
 mod history;
 mod job;
+mod library;
 mod link;
 mod notice;
 mod pipeline;
@@ -32,6 +33,10 @@ pub use fetch::{
 };
 pub use history::{HistoryFilter, HistoryRow, HistoryStatus};
 pub use job::{Job, JobId, JobStatus, Language, Stage, VideoInfo, VideoRef};
+pub use library::{
+    CleanupFile, CleanupPlan, DEFAULT_LIBRARY_CAP, LIBRARY_CAPS, LibraryError, LibraryFiles,
+    LibraryModel, LibrarySettings, human_size,
+};
 pub use notice::Notice;
 pub use pipeline::{Banner, Command, Event, Pipeline, ReadModel};
 pub use publish::{

@@ -14,6 +14,7 @@ vidpipe-store-sqlite = { path = "crates/store-sqlite" }
 vidpipe-fetcher-ytdlp = { path = "crates/fetcher-ytdlp" }
 vidpipe-publisher-facebook = { path = "crates/publisher-facebook" }
 vidpipe-secrets-keychain = { path = "crates/secrets-keychain" }
+vidpipe-library-fs = { path = "crates/library-fs" }
 url = "2.5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
