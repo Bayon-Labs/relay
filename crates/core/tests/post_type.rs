@@ -203,6 +203,7 @@ fn a_page_video_is_requested_with_the_developer_app_and_user_token_for_the_resum
                 app_id: "1234567890".into(),
                 user_token: UserToken("long-lived-abc".into()),
             }),
+            publish_at: None,
         }]
     );
 }

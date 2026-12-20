@@ -77,13 +77,19 @@ const MIGRATIONS: &[&str] = &[
         folder    TEXT    NOT NULL,
         cap_bytes INTEGER NOT NULL
      );",
+    // 6, Scheduled publishing (#9): the time chosen at Review, and whether
+    // a post is held by Facebook until its published time.
+    "ALTER TABLE jobs ADD COLUMN publish_at_ms  INTEGER;
+     ALTER TABLE jobs ADD COLUMN post_scheduled INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE history ADD COLUMN scheduled   INTEGER NOT NULL DEFAULT 0;",
 ];
 
 const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
     info_video_id, info_author, info_description, info_duration_ms, info_width, info_height,
     info_size, info_language, info_file, info_poster,
     failure_title, failure_cause, failure_action, failure_details,
-    page_id, post_type, post_video_id, post_link, post_published_ms";
+    page_id, post_type, post_video_id, post_link, post_published_ms,
+    publish_at_ms, post_scheduled";
 
 pub struct SqliteStore {
     conn: Connection,
@@ -127,7 +133,7 @@ impl Store for SqliteStore {
             .conn
             .prepare(
                 "SELECT job_id, video_id, source_url, page_id, page_name, post_type,
-                        post_video_id, post_link, published_ms
+                        post_video_id, post_link, published_ms, scheduled
                  FROM history ORDER BY id",
             )
             .map_err(raw)?;
@@ -143,12 +149,23 @@ impl Store for SqliteStore {
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, i64>(8)?,
+                    row.get::<_, bool>(9)?,
                 ))
             })
             .map_err(raw)?;
         rows.map(|row| {
-            let (job, video_id, source_url, page, page_name, post_type, post_video_id, link, ms) =
-                row.map_err(raw)?;
+            let (
+                job,
+                video_id,
+                source_url,
+                page,
+                page_name,
+                post_type,
+                post_video_id,
+                link,
+                ms,
+                scheduled,
+            ) = row.map_err(raw)?;
             Ok(HistoryEntry {
                 job: JobId(job as u64),
                 video_id,
@@ -160,6 +177,7 @@ impl Store for SqliteStore {
                     video_id: post_video_id,
                     link,
                     published_at: time_from_column(ms),
+                    scheduled,
                 },
             })
         })
@@ -170,8 +188,8 @@ impl Store for SqliteStore {
         self.conn
             .execute(
                 "INSERT INTO history (job_id, video_id, source_url, page_id, page_name,
-                    post_type, post_video_id, post_link, published_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    post_type, post_video_id, post_link, published_ms, scheduled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     entry.job.0 as i64,
                     entry.video_id,
@@ -182,6 +200,7 @@ impl Store for SqliteStore {
                     entry.post.video_id,
                     entry.post.link,
                     time_to_column(entry.post.published_at),
+                    entry.post.scheduled,
                 ],
             )
             .map_err(raw)?;
@@ -201,7 +220,8 @@ impl Store for SqliteStore {
                     info_language = ?13, info_file = ?14, info_poster = ?15,
                     failure_title = ?16, failure_cause = ?17, failure_action = ?18,
                     failure_details = ?19, page_id = ?20, post_type = ?21,
-                    post_video_id = ?22, post_link = ?23, post_published_ms = ?24
+                    post_video_id = ?22, post_link = ?23, post_published_ms = ?24,
+                    publish_at_ms = ?25, post_scheduled = ?26
                  WHERE id = ?1",
                 params![
                     job.id.0 as i64,
@@ -229,6 +249,8 @@ impl Store for SqliteStore {
                     job.post.as_ref().map(|p| &p.video_id),
                     job.post.as_ref().map(|p| &p.link),
                     job.post.as_ref().map(|p| time_to_column(p.published_at)),
+                    job.publish_at.map(time_to_column),
+                    job.post.as_ref().is_some_and(|p| p.scheduled),
                 ],
             )
             .map_err(raw)?;
@@ -439,6 +461,8 @@ struct SavedJob {
     post_video_id: Option<String>,
     post_link: Option<String>,
     post_published_ms: Option<i64>,
+    publish_at_ms: Option<i64>,
+    post_scheduled: bool,
 }
 
 impl SavedJob {
@@ -470,6 +494,8 @@ impl SavedJob {
             post_video_id: row.get(22)?,
             post_link: row.get(23)?,
             post_published_ms: row.get(24)?,
+            publish_at_ms: row.get(25)?,
+            post_scheduled: row.get(26)?,
         })
     }
 
@@ -505,12 +531,14 @@ impl SavedJob {
         job.info = info;
         job.failure = failure;
         job.page = self.page_id.map(PageId);
+        job.publish_at = self.publish_at_ms.map(time_from_column);
         job.post = match (self.post_type, self.post_link) {
             (Some(post_type), Some(link)) => Some(PublishedPost {
                 post_type: post_type_from_column(&post_type)?,
                 video_id: self.post_video_id.unwrap_or_default(),
                 link,
                 published_at: time_from_column(self.post_published_ms.unwrap_or(0)),
+                scheduled: self.post_scheduled,
             }),
             _ => None,
         };

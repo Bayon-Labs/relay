@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use ureq::http::Response;
@@ -356,17 +356,23 @@ impl Publisher for GraphPublisher {
         token: &PageToken,
         session: &UploadSession,
         description: &str,
+        scheduled_for: Option<SystemTime>,
     ) -> Result<String, PublisherError> {
         let path = format!("/{}/video_reels", page.0);
-        let result = self
+        let mut request = self
             .agent
             .post(&format!("{}{path}", self.graph_url))
             .query("access_token", &token.0)
             .query("video_id", &session.video_id)
-            .query("upload_phase", "finish")
-            .query("video_state", "PUBLISHED")
-            .query("description", description)
-            .send_empty();
+            .query("upload_phase", "finish");
+        // A scheduled Reel: Facebook holds it until `scheduled_publish_time`.
+        request = match scheduled_for {
+            Some(at) => request
+                .query("video_state", "SCHEDULED")
+                .query("scheduled_publish_time", unix_seconds(at)),
+            None => request.query("video_state", "PUBLISHED"),
+        };
+        let result = request.query("description", description).send_empty();
         let done: Success = decode(
             &format!("POST {path} (finish)"),
             result,
@@ -478,16 +484,24 @@ impl Publisher for GraphPublisher {
         token: &PageToken,
         file_handle: &str,
         description: &str,
+        scheduled_for: Option<SystemTime>,
     ) -> Result<PostedVideo, PublisherError> {
         let path = format!("/{}/videos", page.0);
+        let mut form = vec![
+            ("access_token", token.0.clone()),
+            ("description", description.to_owned()),
+            ("fbuploader_video_file_chunk", file_handle.to_owned()),
+        ];
+        // A scheduled Page Video is posted unpublished; Facebook publishes
+        // it at `scheduled_publish_time`.
+        if let Some(at) = scheduled_for {
+            form.push(("published", "false".to_owned()));
+            form.push(("scheduled_publish_time", unix_seconds(at)));
+        }
         let result = self
             .agent
             .post(&format!("{}{path}", self.video_url))
-            .send_form([
-                ("access_token", token.0.as_str()),
-                ("description", description),
-                ("fbuploader_video_file_chunk", file_handle),
-            ]);
+            .send_form(form.iter().map(|(k, v)| (*k, v.as_str())));
         let posted: PostedId =
             decode(&format!("POST {path}"), result, &[&token.0], Context::Other)?;
         let fallback = format!("https://www.facebook.com/{}/videos/{}", page.0, posted.id);
@@ -510,6 +524,14 @@ impl Publisher for GraphPublisher {
             video_id: posted.id,
         })
     }
+}
+
+/// A time as the Graph API's `scheduled_publish_time`: Unix seconds.
+fn unix_seconds(at: SystemTime) -> String {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .to_string()
 }
 
 #[derive(Deserialize)]

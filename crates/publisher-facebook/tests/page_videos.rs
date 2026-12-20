@@ -49,6 +49,7 @@ fn request(file: &std::path::Path, post_type: PostType) -> PublishRequest {
             app_id: "1234567890".into(),
             user_token: UserToken(USER_TOKEN.into()),
         }),
+        publish_at: None,
     }
 }
 
@@ -241,6 +242,37 @@ fn other_reel_errors_and_throttling_elsewhere_are_not_the_daily_limit() {
     match publish(&graph, &request(&video(&dir, 10), PostType::Reel)).last() {
         Some(PublishStep::Failed(error)) => {
             assert_eq!(error.kind, PublisherErrorKind::RateLimited)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Meta's Page videos reference: `published=false` with a
+/// `scheduled_publish_time` (Unix seconds) between 10 minutes and 6 months
+/// ahead holds the video until then.
+#[test]
+fn a_scheduled_page_video_is_posted_unpublished_with_its_publish_time() {
+    let graph = FakeGraph::start(facebook);
+    let dir = tempfile::tempdir().unwrap();
+    let file = video(&dir, 1_000);
+    let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_172_800);
+    let request = PublishRequest {
+        publish_at: Some(at),
+        ..request(&file, PostType::PageVideo)
+    };
+
+    let steps = publish(&graph, &request);
+
+    let requests = graph.requests();
+    let posted = form(&requests[2].body);
+    assert_eq!(requests[2].path, "/v27.0/42/videos");
+    assert_eq!(posted["published"], "false");
+    assert_eq!(posted["scheduled_publish_time"], "1800172800");
+    assert_eq!(posted["description"], "Sleepy cat 😴 #cats & dogs");
+    match steps.last().unwrap() {
+        PublishStep::Published(post) => {
+            assert!(post.scheduled);
+            assert_eq!(post.published_at, at);
         }
         other => panic!("{other:?}"),
     }

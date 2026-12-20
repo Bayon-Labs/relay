@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::fetch::FetchProgress;
 use crate::reel::{PostPlan, plan_post};
@@ -135,6 +135,9 @@ pub struct Job {
     pub page: Option<PageId>,
     /// Upload progress while publishing. Never saved.
     pub upload: Option<UploadProgress>,
+    /// When the Owner chose at Review for Facebook to publish the post;
+    /// `None` means Publish now.
+    pub publish_at: Option<SystemTime>,
     /// Set once published.
     pub post: Option<PublishedPost>,
     /// Facebook refused this Job as a Reel because its Page reached the
@@ -156,6 +159,7 @@ impl Job {
             download: None,
             page: None,
             upload: None,
+            publish_at: None,
             post: None,
             reel_limit_reached: false,
         }

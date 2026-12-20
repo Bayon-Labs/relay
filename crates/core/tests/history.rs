@@ -37,6 +37,7 @@ fn entry(job: u64, video_id: &str, page_id: &str, page_name: &str, days: u64) ->
             video_id: format!("reel-{job}"),
             link: format!("https://www.facebook.com/reel/reel-{job}"),
             published_at: at(days),
+            scheduled: false,
         },
     }
 }
@@ -172,6 +173,7 @@ fn post_anyway_publishes_a_duplicate_on_purpose() {
         video_id: "reel-1".into(),
         link: "https://www.facebook.com/reel/reel-1".into(),
         published_at: at(3),
+        scheduled: false,
     };
     pipeline.execute(Command::RecordPublish(PublishReport {
         job: JOB,

@@ -53,6 +53,7 @@ fn job(id: u64, video_id: &str, published: Option<u64>) -> Job {
                 link: format!("https://www.facebook.com/reel/reel-{id}"),
                 published_at: SystemTime::UNIX_EPOCH
                     + Duration::from_secs(1_800_000_000 + days * 86_400),
+                scheduled: false,
             });
         }
         None => {

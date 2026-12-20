@@ -40,6 +40,7 @@ fn request(file: &std::path::Path) -> PublishRequest {
         file: file.to_owned(),
         description: "Sleepy cat 😴 #cats & dogs".into(),
         uploader: None,
+        publish_at: None,
     }
 }
 
@@ -238,6 +239,38 @@ fn an_upload_error_from_rupload_is_kept_for_show_details() {
                 error.details
             );
             assert!(!error.details.contains(TOKEN));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Meta's Reels guide: finishing with `video_state=SCHEDULED` and a
+/// `scheduled_publish_time` (Unix seconds) more than 10 minutes and within
+/// 29 days ahead holds the Reel until then.
+#[test]
+fn a_scheduled_reel_is_finished_in_the_scheduled_state_with_its_publish_time() {
+    let graph = FakeGraph::start(facebook);
+    let dir = tempfile::tempdir().unwrap();
+    let file = video(&dir, 1_000);
+    let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_172_800);
+    let request = PublishRequest {
+        publish_at: Some(at),
+        ..request(&file)
+    };
+
+    let steps = publish(&graph, &request);
+
+    let requests = graph.requests();
+    let finish = &requests[2].query;
+    assert_eq!(finish["upload_phase"], "finish");
+    assert_eq!(finish["video_state"], "SCHEDULED");
+    assert_eq!(finish["scheduled_publish_time"], "1800172800");
+    assert_eq!(finish["description"], "Sleepy cat 😴 #cats & dogs");
+    match steps.last().unwrap() {
+        PublishStep::Published(post) => {
+            assert!(post.scheduled);
+            assert_eq!(post.published_at, at);
+            assert_eq!(post.link, "https://www.facebook.com/reel/900");
         }
         other => panic!("{other:?}"),
     }

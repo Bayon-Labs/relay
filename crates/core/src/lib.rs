@@ -18,6 +18,7 @@ mod pipeline;
 mod publish;
 mod publisher;
 mod reel;
+mod schedule;
 mod secrets;
 mod store;
 mod tools;
@@ -48,6 +49,10 @@ pub use publisher::{
     PublisherErrorKind, UserToken,
 };
 pub use reel::{PostPlan, REEL_DAILY_LIMIT, REEL_MAX_SECONDS, REEL_MIN_SECONDS, REEL_MIN_SIZE};
+pub use schedule::{
+    Clock, FACEBOOK_MIN_LEAD, PAGE_VIDEO_MAX_LEAD, REEL_MAX_LEAD, ScheduleProblem, ScheduleWindow,
+    SystemClock, UPLOAD_ALLOWANCE,
+};
 pub use secrets::{SecretKey, Secrets, SecretsError};
 pub use store::{Store, StoreError};
 pub use tools::{

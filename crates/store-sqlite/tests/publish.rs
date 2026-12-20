@@ -14,6 +14,7 @@ fn post(video_id: &str) -> PublishedPost {
         video_id: video_id.into(),
         link: format!("https://www.facebook.com/reel/{video_id}"),
         published_at: SystemTime::UNIX_EPOCH + Duration::from_millis(1_766_000_000_123),
+        scheduled: false,
     }
 }
 
@@ -93,4 +94,38 @@ fn history_keeps_whether_a_job_was_posted_as_a_reel_or_a_page_video() {
         history,
         vec![entry(1, PostType::Reel), entry(2, PostType::PageVideo)]
     );
+}
+
+#[test]
+fn a_scheduled_time_and_a_scheduled_post_survive_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vidpipe.sqlite3");
+    let mut job = Job::new(JobId(1), VideoRef::VideoId("1".into()), "https://t/1");
+    SqliteStore::open(&path)
+        .unwrap()
+        .append_jobs(&[job.clone()])
+        .unwrap();
+    job.publish_at = Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1_766_100_000_000));
+    job.post = Some(PublishedPost {
+        scheduled: true,
+        ..post("900")
+    });
+    SqliteStore::open(&path).unwrap().update_job(&job).unwrap();
+    let entry = HistoryEntry {
+        job: JobId(1),
+        video_id: "1".into(),
+        source_url: "https://t/1".into(),
+        page: PageId("42".into()),
+        page_name: "Cats".into(),
+        post: job.post.clone().unwrap(),
+    };
+    SqliteStore::open(&path)
+        .unwrap()
+        .append_history(&entry)
+        .unwrap();
+
+    let mut reopened = SqliteStore::open(&path).unwrap();
+
+    assert_eq!(reopened.load_queue().unwrap(), vec![job]);
+    assert_eq!(reopened.load_history().unwrap(), vec![entry]);
 }

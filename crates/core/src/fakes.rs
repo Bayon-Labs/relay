@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::{
-    Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
+    Clock, Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
     FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, LibraryError,
     LibraryFiles, LibrarySettings, ListedPage, LoginRequest, PageId, PageToken, PostedVideo,
     Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError, Store,
@@ -416,9 +416,14 @@ impl Publisher for FakePublisher {
         token: &PageToken,
         session: &UploadSession,
         description: &str,
+        scheduled_for: Option<SystemTime>,
     ) -> Result<String, PublisherError> {
         let mut state = self.state.lock().unwrap();
-        let call = format!("finish {} {description}", session.video_id);
+        let call = format!(
+            "finish {} {description}{}",
+            session.video_id,
+            scheduled_suffix(scheduled_for)
+        );
         state.publish_calls.push(call);
         state.take_failure(PublisherStep::FinishReel)?;
         check_page_token(page, token)?;
@@ -481,9 +486,14 @@ impl Publisher for FakePublisher {
         token: &PageToken,
         file_handle: &str,
         description: &str,
+        scheduled_for: Option<SystemTime>,
     ) -> Result<PostedVideo, PublisherError> {
         let mut state = self.state.lock().unwrap();
-        let call = format!("post video {} {file_handle} {description}", page.0);
+        let call = format!(
+            "post video {} {file_handle} {description}{}",
+            page.0,
+            scheduled_suffix(scheduled_for)
+        );
         state.publish_calls.push(call);
         state.take_failure(PublisherStep::PostPageVideo)?;
         check_page_token(page, token)?;
@@ -492,6 +502,42 @@ impl Publisher for FakePublisher {
             link: format!("https://www.facebook.com/{}/videos/{video_id}", page.0),
             video_id,
         })
+    }
+}
+
+/// How a fake publish call shows a schedule: ` scheduled <unix seconds>`.
+fn scheduled_suffix(scheduled_for: Option<SystemTime>) -> String {
+    scheduled_for
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| format!(" scheduled {}", d.as_secs()))
+        .unwrap_or_default()
+}
+
+/// A [`Clock`] the test sets and moves. Clones share the same time.
+#[derive(Debug, Clone)]
+pub struct FakeClock {
+    now: Arc<Mutex<SystemTime>>,
+}
+
+impl FakeClock {
+    pub fn at(now: SystemTime) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(now)),
+        }
+    }
+
+    pub fn set(&self, now: SystemTime) {
+        *self.now.lock().unwrap() = now;
+    }
+
+    pub fn advance(&self, by: Duration) {
+        *self.now.lock().unwrap() += by;
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> SystemTime {
+        *self.now.lock().unwrap()
     }
 }
 

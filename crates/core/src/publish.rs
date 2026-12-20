@@ -38,6 +38,9 @@ pub struct PublishRequest {
     pub description: String,
     /// Who uploads a Page Video's file; set only for a Page Video.
     pub uploader: Option<VideoUploader>,
+    /// When Facebook should publish the post; `None` publishes it now. The
+    /// video is uploaded right away either way.
+    pub publish_at: Option<SystemTime>,
 }
 
 /// The Resumable Upload API takes the Owner's developer app and a user
@@ -91,7 +94,10 @@ pub struct PublishedPost {
     pub video_id: String,
     /// The post's address, to open in the browser.
     pub link: String,
+    /// When it went live, or, if `scheduled`, when Facebook will publish it.
     pub published_at: SystemTime,
+    /// Facebook holds the post until `published_at`.
+    pub scheduled: bool,
 }
 
 /// One step of a publish, fed back with [`crate::Command::RecordPublish`].
@@ -160,12 +166,19 @@ fn publish(
                     step: PublishStep::Progress(progress),
                 })
             })?;
-            let link = publisher.finish_reel(page, token, &session, &request.description)?;
+            let link = publisher.finish_reel(
+                page,
+                token,
+                &session,
+                &request.description,
+                request.publish_at,
+            )?;
             Ok(PublishedPost {
                 post_type: PostType::Reel,
                 video_id: session.video_id,
                 link,
-                published_at: SystemTime::now(),
+                published_at: request.publish_at.unwrap_or_else(SystemTime::now),
+                scheduled: request.publish_at.is_some(),
             })
         }
         PostType::PageVideo => {
@@ -201,12 +214,19 @@ fn publish(
                     })
                 },
             )?;
-            let posted = publisher.post_page_video(page, token, &handle, &request.description)?;
+            let posted = publisher.post_page_video(
+                page,
+                token,
+                &handle,
+                &request.description,
+                request.publish_at,
+            )?;
             Ok(PublishedPost {
                 post_type: PostType::PageVideo,
                 video_id: posted.video_id,
                 link: posted.link,
-                published_at: SystemTime::now(),
+                published_at: request.publish_at.unwrap_or_else(SystemTime::now),
+                scheduled: request.publish_at.is_some(),
             })
         }
     }

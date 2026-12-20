@@ -195,7 +195,6 @@ impl Workspace {
 fn history_row(index: usize, row: &HistoryRow, cx: &mut Context<Workspace>) -> AnyElement {
     let entry = row.entry;
     let link = entry.post.link.clone();
-    let again = row.status == HistoryStatus::PostedAgain;
     h_flex()
         .id(("history", index))
         .justify_between()
@@ -230,10 +229,10 @@ fn history_row(index: usize, row: &HistoryRow, cx: &mut Context<Workspace>) -> A
                 )
                 .child(
                     div()
-                        .text_color(if again {
-                            cx.theme().warning
-                        } else {
-                            cx.theme().success
+                        .text_color(match row.status {
+                            HistoryStatus::PostedAgain => cx.theme().warning,
+                            HistoryStatus::Scheduled => cx.theme().info,
+                            HistoryStatus::Published => cx.theme().success,
                         })
                         .child(row.status.name()),
                 )

@@ -2,6 +2,7 @@ use crate::facebook::{Facebook, publishable_page};
 use crate::fetch::{FetchErrorKind, FetchReport, FetchRequest, FetchStep, FetchedVideo};
 use crate::library::{Library, LibraryFiles, LibraryModel};
 use crate::link::{FoundLink, find_links};
+use crate::schedule::{Clock, ScheduleWindow, SystemClock};
 use crate::tools::{ToolsReport, ToolsRun, ToolsStatus};
 use crate::transform::{TransformInput, TransformReport, TransformRequest, TransformStep};
 use crate::{
@@ -54,6 +55,12 @@ pub enum Command {
     EditDescription { job: JobId, description: String },
     /// The Owner chose the Page a Job publishes to, at Review.
     ChoosePage { job: JobId, page: PageId },
+    /// The Owner chose when a Job publishes, at Review: `None` is Publish
+    /// now, otherwise a time inside [`Pipeline::schedule_window`].
+    SetPublishTime {
+        job: JobId,
+        at: Option<std::time::SystemTime>,
+    },
     /// The Owner pressed Publish at Review. Nothing is published without it.
     Publish(JobId),
     /// The Owner pressed Post anyway at Review: publish even though History
@@ -213,6 +220,8 @@ pub struct Pipeline<S: Store> {
     /// in order. Empty in v1.
     transforms: Vec<String>,
     library: Option<Library>,
+    /// What scheduled times are checked against.
+    clock: Box<dyn Clock>,
 }
 
 impl<S: Store> Pipeline<S> {
@@ -252,6 +261,7 @@ impl<S: Store> Pipeline<S> {
             facebook: None,
             transforms: Vec::new(),
             library: None,
+            clock: Box::new(SystemClock),
         })
     }
 
@@ -294,6 +304,52 @@ impl<S: Store> Pipeline<S> {
     pub fn with_transforms(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.transforms = names.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Sets the clock scheduled times are checked against. The Mac's clock
+    /// unless set.
+    pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Box::new(clock);
+        self
+    }
+
+    /// The times the Job's post can be scheduled for right now, for the date
+    /// and time picker at Review. Known once Fetch has finished.
+    pub fn schedule_window(&self, job: JobId) -> Option<ScheduleWindow> {
+        let job = &self.model.queue[self.job_index(job)?];
+        let plan = job.post_plan()?;
+        Some(ScheduleWindow::for_post(plan.post_type, self.clock.now()))
+    }
+
+    /// Checks the Job at `index`'s scheduled time, if any, against the
+    /// window as of now.
+    fn check_publish_time(&self, index: usize) -> Result<(), Failure> {
+        let job = &self.model.queue[index];
+        let Some(at) = job.publish_at else {
+            return Ok(());
+        };
+        let post_type = job
+            .post_plan()
+            .map_or(PostType::Reel, |plan| plan.post_type);
+        let window = ScheduleWindow::for_post(post_type, self.clock.now());
+        window
+            .check(at)
+            .map_err(|problem| Failure::schedule_outside_window(problem, post_type, at, &window))
+    }
+
+    fn set_publish_time(&mut self, id: JobId, at: Option<std::time::SystemTime>) -> Vec<Event> {
+        let Some(index) = self.reviewable(id) else {
+            return Vec::new();
+        };
+        let previous = self.model.queue[index].publish_at;
+        self.model.queue[index].publish_at = at;
+        if let Err(failure) = self.check_publish_time(index) {
+            self.model.queue[index].publish_at = previous;
+            return vec![self.alert(failure)];
+        }
+        let mut events = vec![Event::JobChanged(id)];
+        events.extend(self.save(index));
+        events
     }
 
     /// The Transforms' names, in order.
@@ -349,6 +405,7 @@ impl<S: Store> Pipeline<S> {
                 self.edit_description(job, description)
             }
             Command::ChoosePage { job, page } => self.choose_page(job, page),
+            Command::SetPublishTime { job, at } => self.set_publish_time(job, at),
             Command::Publish(job) => self.publish(job, false),
             Command::PublishAnyway(job) => self.publish(job, true),
             Command::RecordPublish(report) => self.record_publish(report),
@@ -763,7 +820,7 @@ impl<S: Store> Pipeline<S> {
             None => Err(Failure::no_page_chosen()),
             Some(page) => publishable_page(page, &self.model).map(|_| ()),
         };
-        if let Err(failure) = checked {
+        if let Err(failure) = checked.and_then(|()| self.check_publish_time(index)) {
             return vec![self.alert(failure)];
         }
         if !anyway && let Some(earlier) = self.model.duplicate_of(&self.model.queue[index]) {
@@ -787,9 +844,12 @@ impl<S: Store> Pipeline<S> {
             return Err(Failure::no_page_chosen());
         };
         let id = job.id;
+        let publish_at = job.publish_at;
         let post_type = job
             .post_plan()
             .map_or(PostType::Reel, |plan| plan.post_type);
+        // It may have waited in the Queue until its time was too soon.
+        self.check_publish_time(index)?;
         let Some(facebook) = &mut self.facebook else {
             return Err(Failure::facebook_unavailable());
         };
@@ -806,6 +866,7 @@ impl<S: Store> Pipeline<S> {
             file: info.file,
             description: info.description,
             uploader,
+            publish_at,
         })
     }
 

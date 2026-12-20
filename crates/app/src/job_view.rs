@@ -11,18 +11,20 @@ use gpui::{
     StyledImage as _, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::date_picker::{DatePicker, DatePickerState};
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::progress::Progress;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
 };
 use vidpipe_core::{
     Command, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus, PageAvailability,
-    PostType, PublishRequest, Publisher, ReadModel, Stage, Transform, TransformRequest, VideoRef,
-    run_fetch, run_publish, run_transform,
+    PostType, PublishRequest, Publisher, ReadModel, ScheduleWindow, Stage, Transform,
+    TransformRequest, VideoRef, run_fetch, run_publish, run_transform,
 };
 
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, first_offer, local_time};
 
 /// Makes a fetcher that saves into a given Library folder.
 type FetcherFor = dyn Fn(PathBuf) -> Box<dyn Fetcher>;
@@ -168,9 +170,17 @@ pub fn stage_and_status(job: &Job) -> String {
         (_, JobStatus::Running) => "Running".to_owned(),
         (_, JobStatus::ReadyForReview) => "Ready for review".to_owned(),
         (_, JobStatus::Failed) => "Failed".to_owned(),
+        (_, JobStatus::Published) if is_scheduled(job) => "Scheduled".to_owned(),
         (_, JobStatus::Published) => "Done".to_owned(),
     };
     format!("{stage} · {status}")
+}
+
+/// Facebook holds the Job's post and hasn't published it yet.
+fn is_scheduled(job: &Job) -> bool {
+    job.post
+        .as_ref()
+        .is_some_and(|p| p.scheduled && p.published_at > std::time::SystemTime::now())
 }
 
 /// A short name for the Job's video.
@@ -340,10 +350,15 @@ pub fn render_job_details(
                     .p_2()
                     .rounded_md()
                     .bg(cx.theme().muted)
-                    .child(div().text_sm().font_semibold().child(format!(
-                        "Published to {page} as a {}",
-                        post.post_type.name()
-                    )))
+                    .child(div().text_sm().font_semibold().child(if is_scheduled(job) {
+                        format!(
+                            "Scheduled on {page} as a {} for {}",
+                            post.post_type.name(),
+                            local_time(post.published_at)
+                        )
+                    } else {
+                        format!("Published to {page} as a {}", post.post_type.name())
+                    }))
                     .child(
                         div()
                             .text_xs()
@@ -383,10 +398,13 @@ pub fn render_job_details(
 }
 
 /// The Post options at Review: the Page selector (the Default Page
-/// preselected) and the Publish button.
+/// preselected), when to publish (now, or a time inside `range`, Facebook's
+/// scheduling window) and the Publish button.
 pub fn render_publish_controls(
     job: &Job,
     model: &ReadModel,
+    range: Option<ScheduleWindow>,
+    picker: Option<&Entity<DatePickerState>>,
     cx: &Context<Workspace>,
 ) -> AnyElement {
     let id = job.id;
@@ -426,7 +444,11 @@ pub fn render_publish_controls(
     let publish = Button::new("publish")
         .primary()
         .icon(IconName::ArrowUp)
-        .label(format!("Publish as {}", post_type.name()))
+        .label(if job.publish_at.is_some() {
+            format!("Schedule as {}", post_type.name())
+        } else {
+            format!("Publish as {}", post_type.name())
+        })
         .disabled(target.is_none() || busy || duplicate.is_some())
         .on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| this.send(Command::Publish(id), cx)),
@@ -453,6 +475,7 @@ pub fn render_publish_controls(
             )
         })
         .child(h_flex().flex_wrap().gap_1().children(pages))
+        .child(render_when(job, range, picker, cx))
         .when_some(plan, |this, plan| {
             this.child(
                 v_flex()
@@ -475,6 +498,62 @@ pub fn render_publish_controls(
             )
         })
         .children(duplicate.map(|earlier| render_duplicate_warning(id, earlier, busy, cx)))
+        .into_any_element()
+}
+
+/// When to publish: now, or a date and time Facebook holds the post until.
+fn render_when(
+    job: &Job,
+    range: Option<ScheduleWindow>,
+    picker: Option<&Entity<DatePickerState>>,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    let id = job.id;
+    let scheduled = job.publish_at.is_some();
+    let now = Button::new("publish-now")
+        .small()
+        .label("Publish now")
+        .selected(!scheduled)
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.send(Command::SetPublishTime { job: id, at: None }, cx)
+        }));
+    let later = Button::new("schedule")
+        .small()
+        .icon(IconName::Calendar)
+        .label("Schedule")
+        .selected(scheduled)
+        .disabled(range.is_none())
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if let Some(range) = range {
+                let at = Some(first_offer(&range));
+                this.send(Command::SetPublishTime { job: id, at }, cx)
+            }
+        }));
+    v_flex()
+        .gap_1()
+        .pt_1()
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().muted_foreground)
+                .child("When"),
+        )
+        .child(h_flex().gap_1().child(now).child(later))
+        .when(scheduled, |this| {
+            this.children(picker.map(|state| DatePicker::new(state).small()))
+                .children(range.map(|range| {
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "Facebook allows {} to {}. It's uploaded now and Facebook \
+                             publishes it then, so your Mac can be off.",
+                            local_time(range.earliest),
+                            local_time(range.latest)
+                        ))
+                }))
+        })
         .into_any_element()
 }
 

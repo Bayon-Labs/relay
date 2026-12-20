@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::{FacebookAccount, PageId, PostedVideo, UploadProgress, UploadSession, VideoUploader};
 
@@ -55,13 +56,15 @@ pub trait Publisher: Send {
     ) -> Result<(), PublisherError>;
 
     /// Phase 3: publishes the uploaded Reel with its Description, and
-    /// returns the post's link.
+    /// returns the post's link. With `scheduled_for`, Facebook holds the Reel
+    /// (`video_state=SCHEDULED`) and publishes it then.
     fn finish_reel(
         &mut self,
         page: &PageId,
         token: &PageToken,
         session: &UploadSession,
         description: &str,
+        scheduled_for: Option<SystemTime>,
     ) -> Result<String, PublisherError>;
 
     /// Publishing a Page Video, step 1: opens a Resumable Upload API session
@@ -86,13 +89,15 @@ pub trait Publisher: Send {
     ) -> Result<String, PublisherError>;
 
     /// Step 3: publishes the uploaded file to the Page's `videos` edge with
-    /// its Description.
+    /// its Description. With `scheduled_for`, it's posted unpublished and
+    /// Facebook publishes it then.
     fn post_page_video(
         &mut self,
         page: &PageId,
         token: &PageToken,
         file_handle: &str,
         description: &str,
+        scheduled_for: Option<SystemTime>,
     ) -> Result<PostedVideo, PublisherError>;
 }
 

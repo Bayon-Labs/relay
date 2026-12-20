@@ -31,10 +31,13 @@ use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_setting
 mod facebook_settings;
 mod history_view;
 mod library_settings;
+mod schedule_picker;
 
 use facebook_settings::FacebookSettings;
 use history_view::HistoryView;
 pub use history_view::local_time;
+use schedule_picker::SchedulePicker;
+pub use schedule_picker::first_offer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -85,6 +88,8 @@ pub struct Workspace {
     selected: Option<JobId>,
     /// The Description editor of the Job at Review in the Details panel.
     description: Option<(JobId, Entity<TextareaState>, Subscription)>,
+    /// The date and time picker of the scheduled Job at Review.
+    schedule: Option<SchedulePicker>,
 }
 
 impl Workspace {
@@ -114,7 +119,20 @@ impl Workspace {
             history,
             selected: None,
             description: None,
+            schedule: None,
         };
+        // Redraw every minute so scheduled posts turn published on time.
+        cx.spawn(async move |workspace, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                if workspace.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
         // Measure the Library against its size cap on every launch.
@@ -343,6 +361,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_description_editor(window, cx);
+        self.sync_schedule_picker(window, cx);
         let model = self.pipeline.as_ref().ok().map(|p| p.read_model());
         let center = self.render_center(model, cx);
         let editor = self.description.as_ref().map(|(_, state, _)| state);
@@ -351,7 +370,15 @@ impl Render for Workspace {
             None => placeholder("Select a Job.", cx),
         };
         let post_options = match model.and_then(|m| Some((m, self.shown_job(m)?))) {
-            Some((model, job)) if reviewable(job) => render_publish_controls(job, model, cx),
+            Some((model, job)) if reviewable(job) => {
+                let range = self
+                    .pipeline
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.schedule_window(job.id));
+                let picker = self.schedule.as_ref().map(|(_, state, _)| state);
+                render_publish_controls(job, model, range, picker, cx)
+            }
             _ => placeholder("Page and schedule appear at Review.", cx),
         };
         let bottom = self.render_bottom(cx);

@@ -110,6 +110,7 @@ fn post(link: &str) -> PublishedPost {
         video_id: "reel-1".into(),
         link: link.into(),
         published_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        scheduled: false,
     }
 }
 
@@ -190,6 +191,7 @@ fn publish_asks_for_the_reel_with_the_edited_description_and_the_chosen_pages_to
             file,
             description: "Edited #cats".into(),
             uploader: None,
+            publish_at: None,
         }]
     );
     let job = &pipeline.read_model().queue[0];

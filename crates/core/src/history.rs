@@ -14,15 +14,22 @@ pub enum HistoryStatus {
     /// Published to a Page that already had the same video: the Owner
     /// pressed Post anyway.
     PostedAgain,
+    /// Uploaded and held by Facebook until its time, which hasn't come yet.
+    Scheduled,
 }
 
 impl HistoryStatus {
-    pub const ALL: [HistoryStatus; 2] = [HistoryStatus::Published, HistoryStatus::PostedAgain];
+    pub const ALL: [HistoryStatus; 3] = [
+        HistoryStatus::Published,
+        HistoryStatus::PostedAgain,
+        HistoryStatus::Scheduled,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             HistoryStatus::Published => "Published",
             HistoryStatus::PostedAgain => "Posted again",
+            HistoryStatus::Scheduled => "Scheduled",
         }
     }
 }
@@ -72,19 +79,28 @@ impl HistoryFilter {
 }
 
 impl ReadModel {
-    /// History entries matching `filter`, newest first.
+    /// History entries matching `filter`, newest first, as of now.
     pub fn find_history(&self, filter: &HistoryFilter) -> Vec<HistoryRow<'_>> {
+        self.find_history_at(filter, SystemTime::now())
+    }
+
+    /// History entries matching `filter`, newest first, as of `now`: a
+    /// scheduled post is Scheduled until its time.
+    pub fn find_history_at(&self, filter: &HistoryFilter, now: SystemTime) -> Vec<HistoryRow<'_>> {
         let mut posted = HashSet::new();
         let mut rows: Vec<HistoryRow> = self
             .history
             .iter()
-            .map(|entry| HistoryRow {
-                entry,
-                status: if posted.insert((entry.video_id.as_str(), entry.page.0.as_str())) {
+            .map(|entry| {
+                let first = posted.insert((entry.video_id.as_str(), entry.page.0.as_str()));
+                let status = if entry.post.scheduled && entry.post.published_at > now {
+                    HistoryStatus::Scheduled
+                } else if first {
                     HistoryStatus::Published
                 } else {
                     HistoryStatus::PostedAgain
-                },
+                };
+                HistoryRow { entry, status }
             })
             .filter(|row| filter.matches(row))
             .collect();

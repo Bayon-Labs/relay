@@ -1,7 +1,10 @@
 use crate::fetch::{FetchError, FetchErrorKind};
 use crate::tools::{FailedStep, Tool, ToolsError, ToolsErrorKind};
 use crate::transform::TransformError;
-use crate::{HistoryEntry, PublisherError, PublisherErrorKind, SecretsError, StoreError};
+use std::time::SystemTime;
+
+use crate::schedule::{ScheduleProblem, ScheduleWindow};
+use crate::{HistoryEntry, PostType, PublisherError, PublisherErrorKind, SecretsError, StoreError};
 
 /// A failure the Owner can see: a plain-language title, the likely cause and
 /// the primary action, with the raw error kept for "Show details".
@@ -301,6 +304,52 @@ impl Failure {
                 .into(),
             action: "Free up some disk space. The post link is still on the Job".into(),
             details: error.details,
+        }
+    }
+
+    /// A scheduled time is outside the window Facebook accepts.
+    pub(crate) fn schedule_outside_window(
+        problem: ScheduleProblem,
+        post_type: PostType,
+        at: SystemTime,
+        window: &ScheduleWindow,
+    ) -> Self {
+        let kind = post_type.name();
+        let (title, cause, action) = match (problem, post_type) {
+            (ScheduleProblem::TooSoon, _) => (
+                "That time is too soon for Facebook",
+                format!(
+                    "Facebook only schedules a {kind} at least 10 minutes ahead, and vidpipe \
+                     keeps 5 more minutes for the upload."
+                ),
+                "Pick a time at least 15 minutes from now, or Publish now",
+            ),
+            (ScheduleProblem::TooLate, PostType::Reel) => (
+                "That time is too far ahead for Facebook",
+                "Facebook only schedules a Reel up to 29 days ahead.".to_owned(),
+                "Pick a time within the next 29 days",
+            ),
+            (ScheduleProblem::TooLate, PostType::PageVideo) => (
+                "That time is too far ahead for Facebook",
+                "Facebook only schedules a Page Video up to 6 months ahead.".to_owned(),
+                "Pick a time within the next 180 days",
+            ),
+        };
+        let secs = |t: SystemTime| {
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
+        Self {
+            title: title.into(),
+            cause,
+            action: action.into(),
+            details: format!(
+                "{kind} scheduled_publish_time {} is outside {}..={} (Unix seconds)",
+                secs(at),
+                secs(window.earliest),
+                secs(window.latest)
+            ),
         }
     }
 
