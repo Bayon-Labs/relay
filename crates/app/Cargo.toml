@@ -23,8 +23,10 @@ vidpipe-engine-claude.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true
+gpui-base = "=1.0.0"
 gpui-kit-assets.workspace = true
 dirs.workspace = true
+serde_json = "1.0.157"
 jiff = "1.1"
 
 # The inline video preview: AVPlayer frames drawn with GPUI's `surface`.

@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, ClickEvent, Context, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::{h_flex, v_flex};
@@ -14,14 +14,21 @@ use jiff::civil::Date;
 use vidpipe_core::{ReadModel, StatsBucket, StatsPeriod, human_size};
 
 use super::Workspace;
-use crate::theme::{GAP, Palette};
-use crate::ui::{self, Bars, placeholder, titled_card};
+use super::panels::{PanelKind, PanelParts};
+use crate::theme::Palette;
+use crate::ui::{self, Bars, placeholder};
 
 /// How many days, weeks or months the counts show.
 const SHOWN: usize = 14;
 
 impl Workspace {
-    pub(super) fn render_stats(&self, model: &ReadModel, cx: &mut Context<Self>) -> AnyElement {
+    /// The Stats panel of `kind`.
+    pub(super) fn render_stats_panel(
+        &self,
+        kind: PanelKind,
+        model: &ReadModel,
+        cx: &mut Context<Self>,
+    ) -> PanelParts {
         let period = self.stats_period;
         let tz = jiff::tz::TimeZone::system();
         let now = self.now();
@@ -36,13 +43,12 @@ impl Workspace {
         });
         let switcher = ui::segmented().children(periods).into_any_element();
         if model.stats_events.is_empty() {
-            return titled_card(
-                "Overview",
-                Some(switcher),
+            let switcher = (kind == PanelKind::Overview).then_some(switcher);
+            return PanelParts::new(
+                kind.title(),
+                switcher,
                 placeholder("Stats appear once Jobs have run."),
-            )
-            .flex_1()
-            .into_any_element();
+            );
         }
         let today = jiff::Timestamp::try_from(now)
             .map(|t| t.to_zoned_datetime(tz.clone()).date())
@@ -61,7 +67,7 @@ impl Workspace {
                     ))),
             )
         };
-        let overview = titled_card(
+        let overview = PanelParts::new(
             "Overview",
             Some(switcher),
             h_flex()
@@ -89,8 +95,7 @@ impl Workspace {
                                 .to_string(),
                         )),
                 ),
-        )
-        .flex_none();
+        );
 
         let groups: Vec<Bars> = shown
             .iter()
@@ -108,8 +113,12 @@ impl Workspace {
                 "Page Videos",
             ))
             .into_any_element();
-        let published =
-            titled_card("Published", Some(legend), ui::bar_chart(&groups, px(170.))).flex_1();
+        if kind == PanelKind::Overview {
+            return overview;
+        }
+        if kind == PanelKind::Published {
+            return PanelParts::new("Published", Some(legend), ui::bar_chart(&groups, px(170.)));
+        }
 
         let library = &model.library;
         let usage = library
@@ -155,16 +164,19 @@ impl Workspace {
                     .into_any_element()
             }
         };
-        let gauge_card = titled_card("Library", None, gauge).w(px(380.)).flex_none();
+        if kind == PanelKind::LibraryUsage {
+            return PanelParts::new("Library", None, gauge);
+        }
 
         let day_stats = model.stats(StatsPeriod::Day, &tz, now);
         let weeks = 40;
-        let activity = titled_card(
-            "Activity",
-            Some(ui::label(format!("Jobs per day, last {weeks} weeks")).into_any_element()),
-            waffle_grid(&day_stats.buckets, today, weeks),
-        )
-        .flex_1();
+        if kind == PanelKind::Activity {
+            return PanelParts::new(
+                "Activity",
+                Some(ui::label(format!("Jobs per day, last {weeks} weeks")).into_any_element()),
+                waffle_grid(&day_stats.buckets, today, weeks),
+            );
+        }
 
         let failures: AnyElement = if stats.failures.is_empty() {
             placeholder("No failures.")
@@ -204,9 +216,9 @@ impl Workspace {
                 }))
                 .into_any_element()
         };
-        let failures_card = titled_card("Failures by cause", None, failures)
-            .w(px(380.))
-            .flex_none();
+        if kind == PanelKind::Failures {
+            return PanelParts::new("Failures by cause", None, failures);
+        }
 
         let rows = shown.iter().rev().map(|b| {
             count_row(
@@ -223,32 +235,7 @@ impl Workspace {
             ))
             .children(rows);
 
-        div()
-            .id("stats")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .gap(GAP)
-                    .child(overview)
-                    .child(
-                        h_flex()
-                            .items_stretch()
-                            .gap(GAP)
-                            .child(published)
-                            .child(gauge_card),
-                    )
-                    .child(
-                        h_flex()
-                            .items_stretch()
-                            .gap(GAP)
-                            .child(activity)
-                            .child(failures_card),
-                    )
-                    .child(titled_card("Counts", None, table)),
-            )
-            .into_any_element()
+        PanelParts::new("Counts", None, table)
     }
 }
 

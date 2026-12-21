@@ -228,6 +228,8 @@ pub fn apply(window: &mut Window, cx: &mut App) {
         theme.colors.blue = light;
         theme.colors.blue_light = light.opacity(0.2);
 
+        // A panel that scrolls always shows its scrollbar.
+        theme.scrollbar_mode = gpui_component::scroll::ScrollbarMode::Always;
         theme.colors.scrollbar = Hsla::transparent_black();
         theme.colors.scrollbar_thumb = strong;
         theme.colors.scrollbar_thumb_hover = Palette::muted();

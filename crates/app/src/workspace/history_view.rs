@@ -15,8 +15,9 @@ use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{HistoryFilter, HistoryRow, HistoryStatus, PageId, ReadModel};
 
 use super::Workspace;
+use super::panels::PanelParts;
 use crate::theme::Palette;
-use crate::ui::{self, placeholder, titled_card};
+use crate::ui::{self, placeholder};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -95,7 +96,7 @@ impl HistoryView {
 }
 
 impl Workspace {
-    pub(super) fn render_history(&self, model: &ReadModel, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_history(&self, model: &ReadModel, cx: &mut Context<Self>) -> PanelParts {
         let view = &self.history;
         let rows = model.find_history_at(&view.filter(cx), self.now());
         let list: AnyElement = if model.history.is_empty() {
@@ -132,24 +133,14 @@ impl Workspace {
             )))
             .child(ui::segmented().children(periods))
             .into_any_element();
-        titled_card(
+        PanelParts::new(
             "History",
             Some(right),
             v_flex()
-                .size_full()
                 .gap_3()
                 .child(self.render_history_filters(model, cx))
-                .child(
-                    div()
-                        .id("history-rows")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(list),
-                ),
+                .child(list),
         )
-        .flex_1()
-        .into_any_element()
     }
 
     fn render_history_filters(&self, model: &ReadModel, cx: &mut Context<Self>) -> AnyElement {

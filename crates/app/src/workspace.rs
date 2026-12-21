@@ -26,17 +26,18 @@ use crate::job_view::{
 };
 use crate::menus::{
     CancelJob, Minimize, MoveJobDown, MoveJobUp, NextForReview, PreviousForReview, RemoveJob,
-    WORKSPACE, Zoom,
+    ResetLayout, WORKSPACE, Zoom,
 };
 use crate::theme::{GAP, Palette};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
-use crate::ui::{self, placeholder, titled_card};
+use crate::ui::{self, placeholder};
 
 mod claude_settings;
 mod facebook_settings;
 mod general_settings;
 mod history_view;
 mod library_settings;
+mod panels;
 mod rewrite;
 mod schedule_picker;
 mod stats_view;
@@ -46,6 +47,7 @@ use facebook_settings::FacebookSettings;
 use general_settings::GeneralSettings;
 use history_view::HistoryView;
 pub use history_view::local_time;
+use panels::{PageDock, PanelKind, PanelParts};
 use schedule_picker::SchedulePicker;
 pub use schedule_picker::first_offer;
 
@@ -103,6 +105,8 @@ pub struct Workspace {
     preview: Option<(JobId, Entity<crate::player::InlinePlayer>)>,
     /// Failures whose raw details the Owner opened with "Show details".
     shown_details: std::collections::HashSet<u64>,
+    /// Each page's dockable panels, in `Section::ALL` order.
+    docks: Vec<PageDock>,
 }
 
 impl Workspace {
@@ -143,7 +147,13 @@ impl Workspace {
                 }
             },
         );
+        panels::register_panels(cx.weak_entity(), cx);
+        let docks = Section::ALL
+            .iter()
+            .map(|section| panels::page_dock(*section, window, cx))
+            .collect();
         let mut this = Self {
+            docks,
             pipeline,
             section: Section::Queue,
             focus_handle,
@@ -418,16 +428,13 @@ impl Workspace {
     }
 
     /// The Queue card: one dense row per Job, with its status tag.
-    fn render_queue(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_queue(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> PanelParts {
         let body =
             match model {
                 Some(model) if !model.queue.is_empty() => {
                     let shown = self.shown_job(model).map(|j| j.id);
                     let now = self.now();
                     v_flex()
-                        .id("queue")
-                        .size_full()
-                        .overflow_y_scroll()
                         .children(model.queue.iter().enumerate().map(|(index, job)| {
                             render_job(job, index, shown == Some(job.id), now, cx)
                         }))
@@ -452,28 +459,93 @@ impl Workspace {
                 this.child(ui::tag(format!("{review} to review"), Palette::white()))
             })
             .into_any_element();
-        titled_card("Queue", Some(right), body)
-            .flex_1()
-            .into_any_element()
+        PanelParts::new("Queue", Some(right), body)
     }
 
-    /// The Queue view: banners, the Queue and Log/Progress on the left;
-    /// Details and Post options on the right.
-    fn render_queue_view(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+    /// The failure and Library banners, pinned above the Queue page's panels.
+    fn render_banners(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let banners = model.map(|m| m.banners()).unwrap_or_default();
+        model
+            .and_then(|m| library_settings::render_library_banner(&m.library, cx))
+            .into_iter()
+            .chain(banners.iter().map(|b| render_banner(b, cx)))
+            .collect()
+    }
+
+    /// What the panel of `kind` shows.
+    pub(super) fn panel_parts(&self, kind: PanelKind, cx: &mut Context<Self>) -> PanelParts {
+        let model = self.pipeline.as_ref().ok().map(|p| p.read_model());
+        match kind {
+            PanelKind::Queue => return self.render_queue(model, cx),
+            PanelKind::Log => return self.render_log(cx),
+            PanelKind::Progress => {
+                return PanelParts::new("Progress", None, self.render_progress(cx));
+            }
+            _ => {}
+        }
+        let Some(model) = model else {
+            return PanelParts::new(
+                kind.title(),
+                None,
+                placeholder("Relay couldn't start. See the Log."),
+            );
+        };
+        match kind {
+            PanelKind::Details => self.render_details(model, cx),
+            PanelKind::PostOptions => self.render_post_options(model, cx),
+            PanelKind::History => self.render_history(model, cx),
+            PanelKind::Overview
+            | PanelKind::Published
+            | PanelKind::LibraryUsage
+            | PanelKind::Activity
+            | PanelKind::Failures
+            | PanelKind::Counts => self.render_stats_panel(kind, model, cx),
+            PanelKind::General => PanelParts::new(
+                "General",
+                None,
+                self.render_general_settings(&model.settings, cx),
+            ),
+            PanelKind::Claude => PanelParts::new(
+                "Claude",
+                None,
+                self.render_claude_settings(&model.settings, cx),
+            ),
+            PanelKind::Facebook => PanelParts::new(
+                "Facebook",
+                None,
+                self.render_facebook_settings(&model.facebook, cx),
+            ),
+            PanelKind::LibrarySettings => PanelParts::new(
+                "Library",
+                None,
+                library_settings::render_library_settings(&model.library, cx),
+            ),
+            PanelKind::Tools => {
+                PanelParts::new("Tools", None, render_tools_settings(&model.tools, cx))
+            }
+            PanelKind::Queue | PanelKind::Log | PanelKind::Progress => unreachable!(),
+        }
+    }
+
+    /// The shown Job's details: status, preview, Description, facts.
+    fn render_details(&self, model: &ReadModel, cx: &mut Context<Self>) -> PanelParts {
+        let Some(job) = self.shown_job(model) else {
+            return PanelParts::new("Details", None, placeholder("Select a Job."));
+        };
         let editor = self.description.as_ref().map(|(_, state, _)| state);
         let preview = self.preview.as_ref().map(|(_, player)| player.clone());
-        let shown = model.and_then(|m| Some((m, self.shown_job(m)?)));
-        let details = match shown {
-            Some((model, job)) => {
-                let rewrite = self.render_rewrite(job, cx);
-                render_job_details(job, model, self.now(), editor, rewrite, preview, cx)
-            }
-            None => placeholder("Select a Job."),
-        };
-        let details_title = shown.map_or_else(|| "Details".into(), |(_, job)| video_label(job));
-        let post_options = match shown {
-            Some((model, job)) if job.reviewable() => {
+        let rewrite = self.render_rewrite(job, cx);
+        PanelParts::new(
+            video_label(job),
+            None,
+            render_job_details(job, model, self.now(), editor, rewrite, preview, cx),
+        )
+    }
+
+    /// The Page, schedule and Publish button of the shown Job at Review.
+    fn render_post_options(&self, model: &ReadModel, cx: &mut Context<Self>) -> PanelParts {
+        let body = match self.shown_job(model) {
+            Some(job) if job.reviewable() => {
                 let range = self
                     .pipeline
                     .as_ref()
@@ -484,98 +556,30 @@ impl Workspace {
             }
             _ => placeholder("Page and schedule appear at Review."),
         };
-        h_flex()
+        PanelParts::new("Post options", None, body)
+    }
+
+    /// The page: the Queue page's banners over its panels; the others' panels.
+    fn render_section(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
+        let area = self.docks[self.section_index()].area.clone();
+        v_flex()
             .flex_1()
             .min_h_0()
-            .items_start()
             .gap(GAP)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .gap(GAP)
-                    .children(
-                        model.and_then(|m| library_settings::render_library_banner(&m.library, cx)),
-                    )
-                    .children(banners.iter().map(|b| render_banner(b, cx)))
-                    .child(self.render_queue(model, cx))
-                    .child(self.render_bottom(cx)),
-            )
-            .child(
-                v_flex()
-                    .w(px(380.))
-                    .flex_none()
-                    .h_full()
-                    .gap(GAP)
-                    .child(
-                        titled_card(
-                            details_title,
-                            None,
-                            // Scrolls, so the Description editor stays
-                            // reachable when Post options grows.
-                            div()
-                                .id("details-scroll")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .child(details),
-                        )
-                        .flex_1(),
-                    )
-                    .child(
-                        titled_card("Post options", None, post_options)
-                            .flex_none()
-                            .min_h(px(250.)),
-                    ),
-            )
+            .when(self.section == Section::Queue, |this| {
+                this.children(self.render_banners(model, cx))
+            })
+            // Each card insets half a gap, so pull the dock out by as much
+            // to keep its outer cards a gap from the window and top bar.
+            .child(div().flex_1().min_h_0().m(-(GAP / 2.)).child(area))
             .into_any_element()
     }
 
-    /// Every other view: one area of cards.
-    fn render_section(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(model) = model else {
-            return self.render_queue_view(None, cx);
-        };
-        match self.section {
-            Section::Queue => self.render_queue_view(Some(model), cx),
-            Section::History => self.render_history(model, cx),
-            Section::Stats => self.render_stats(model, cx),
-            Section::Settings => {
-                let general = self.render_general_settings(&model.settings, cx);
-                let claude = self.render_claude_settings(&model.settings, cx);
-                let facebook = self.render_facebook_settings(&model.facebook, cx);
-                let library = library_settings::render_library_settings(&model.library, cx);
-                let tools = render_tools_settings(&model.tools, cx);
-                div()
-                    .id("settings")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .gap(GAP)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(GAP)
-                                    .child(titled_card("General", None, general))
-                                    .child(titled_card("Library", None, library))
-                                    .child(titled_card("Tools", None, tools)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(GAP)
-                                    .child(titled_card("Facebook", None, facebook))
-                                    .child(titled_card("Claude", None, claude)),
-                            ),
-                    )
-                    .into_any_element()
-            }
-        }
+    fn section_index(&self) -> usize {
+        Section::ALL
+            .iter()
+            .position(|s| *s == self.section)
+            .unwrap_or(0)
     }
 
     /// The time now by the core's clock.
@@ -618,7 +622,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_bottom(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_log(&self, cx: &Context<Self>) -> PanelParts {
         let lines: Vec<AnyElement> = match &self.pipeline {
             Ok(pipeline) => {
                 let model = pipeline.read_model();
@@ -635,43 +639,17 @@ impl Workspace {
             Err(failure) => vec![failure_line(failure, &self.shown_details, cx)],
         };
         let count = lines.len();
-        let log = if lines.is_empty() {
+        let body = if lines.is_empty() {
             placeholder("No messages yet.")
         } else {
-            div()
-                .id("log-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .child(v_flex().gap_2().children(lines))
-                .into_any_element()
+            v_flex().gap_2().children(lines).into_any_element()
         };
-        h_flex()
-            .flex_none()
-            .h(px(180.))
-            .gap(GAP)
-            .child(
-                titled_card(
-                    "Log",
-                    Some(
-                        ui::label(if count == 1 {
-                            "1 message".to_owned()
-                        } else {
-                            format!("{count} messages")
-                        })
-                        .into_any_element(),
-                    ),
-                    log,
-                )
-                .flex_1()
-                .h_full(),
-            )
-            .child(
-                titled_card("Progress", None, self.render_progress(cx))
-                    .w(px(320.))
-                    .flex_none()
-                    .h_full(),
-            )
-            .into_any_element()
+        let right = ui::label(if count == 1 {
+            "1 message".to_owned()
+        } else {
+            format!("{count} messages")
+        });
+        PanelParts::new("Log", Some(right.into_any_element()), body)
     }
 }
 
@@ -773,6 +751,10 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &RemoveJob, _, cx| {
                 this.on_job_shortcut(Command::RemoveJob, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ResetLayout, window, cx| {
+                let index = this.section_index();
+                panels::reset_layout(this.section, &this.docks[index], window, cx);
             }))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())

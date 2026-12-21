@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_component::{h_flex, v_flex};
 
-use crate::theme::{CARD_RADIUS, CONTROL_RADIUS, NUMBER_SIZE, Palette, TITLE_SIZE};
+use crate::theme::{CARD_RADIUS, CONTROL_RADIUS, NUMBER_SIZE, Palette};
 
 /// A bordered card on the canvas.
 pub fn card() -> Div {
@@ -24,40 +24,6 @@ pub fn card() -> Div {
         .border_color(Palette::border())
         .rounded(CARD_RADIUS)
         .overflow_hidden()
-}
-
-/// A card's header: the title on the left, small controls on the right.
-pub fn card_header(title: impl Into<SharedString>, right: Option<AnyElement>) -> Div {
-    h_flex()
-        .flex_none()
-        .h(px(40.))
-        .px_3()
-        .gap_2()
-        .justify_between()
-        .child(
-            div()
-                .text_size(TITLE_SIZE)
-                .text_color(Palette::white())
-                .child(title.into()),
-        )
-        .children(right)
-}
-
-/// A card with a header and a padded body that fills the rest.
-pub fn titled_card(
-    title: impl Into<SharedString>,
-    right: Option<AnyElement>,
-    body: impl IntoElement,
-) -> Div {
-    card().child(card_header(title, right)).child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .px_3()
-            .pb_3()
-            .overflow_hidden()
-            .child(body),
-    )
 }
 
 /// A row of segments, such as `Day Week Month`.

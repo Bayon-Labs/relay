@@ -3,7 +3,10 @@
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, actions};
 use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 
-actions!(vidpipe, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom]);
+actions!(
+    vidpipe,
+    [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, ResetLayout]
+);
 actions!(
     queue,
     [
@@ -72,6 +75,7 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Cancel Job", CancelJob),
             MenuItem::action("Remove Job", RemoveJob),
         ]),
+        Menu::new("View").items([MenuItem::action("Reset Layout", ResetLayout)]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
