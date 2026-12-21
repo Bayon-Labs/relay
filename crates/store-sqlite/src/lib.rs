@@ -111,6 +111,15 @@ const MIGRATIONS: &[&str] = &[
     // 10, Code review: the failure's category (`FailureKind::code`), so
     // banners and waiting Jobs don't depend on the failure's wording.
     "ALTER TABLE jobs ADD COLUMN failure_kind TEXT;",
+    // 11, Translate & Hashtags (#20, #21): the Description as fetched, once a
+    // Transform changes it, and the Transforms turned off, one name per line.
+    "ALTER TABLE jobs ADD COLUMN info_original_description TEXT;
+     ALTER TABLE settings ADD COLUMN transforms_off TEXT NOT NULL DEFAULT '';",
+    // 12, Instructions: the Owner's standing guidance for each Transform.
+    "CREATE TABLE transform_instructions (
+        name         TEXT PRIMARY KEY,
+        instructions TEXT NOT NULL
+     );",
 ];
 
 const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
@@ -118,7 +127,8 @@ const JOB_COLUMNS: &str = "id, video_kind, video, source_url, stage, status,
     info_size, info_language, info_file, info_poster,
     failure_title, failure_cause, failure_action, failure_details,
     page_id, post_type, post_video_id, post_link, post_published_ms,
-    publish_at_ms, post_scheduled, uploaded_kind, uploaded_id, uploaded_url, failure_kind";
+    publish_at_ms, post_scheduled, uploaded_kind, uploaded_id, uploaded_url, failure_kind,
+    info_original_description";
 
 pub struct SqliteStore {
     conn: Connection,
@@ -263,7 +273,7 @@ impl Store for SqliteStore {
                     post_video_id = ?22, post_link = ?23, post_published_ms = ?24,
                     publish_at_ms = ?25, post_scheduled = ?26,
                     uploaded_kind = ?27, uploaded_id = ?28, uploaded_url = ?29,
-                    failure_kind = ?30
+                    failure_kind = ?30, info_original_description = ?31
                  WHERE id = ?1",
                 params![
                     job.id.0 as i64,
@@ -297,6 +307,7 @@ impl Store for SqliteStore {
                     uploaded_id,
                     uploaded_url,
                     failure.map(|f| f.kind.code()),
+                    info.and_then(|i| i.original_description.as_ref()),
                 ],
             )
             .map_err(raw)?;
@@ -335,26 +346,61 @@ impl Store for SqliteStore {
     }
 
     fn load_settings(&mut self) -> Result<Option<Settings>, StoreError> {
+        let mut select = self
+            .conn
+            .prepare("SELECT name, instructions FROM transform_instructions")
+            .map_err(raw)?;
+        let instructions = select
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(raw)?
+            .collect::<Result<_, _>>()
+            .map_err(raw)?;
+        drop(select);
         self.conn
-            .query_row("SELECT channel, notifications FROM settings", [], |row| {
-                Ok(Settings {
-                    channel: row.get(0)?,
-                    notifications: row.get::<_, i64>(1)? != 0,
-                })
-            })
+            .query_row(
+                "SELECT channel, notifications, transforms_off FROM settings",
+                [],
+                |row| {
+                    Ok(Settings {
+                        channel: row.get(0)?,
+                        notifications: row.get::<_, i64>(1)? != 0,
+                        transforms_off: row
+                            .get::<_, String>(2)?
+                            .lines()
+                            .map(str::to_owned)
+                            .collect(),
+                        instructions,
+                    })
+                },
+            )
             .optional()
             .map_err(raw)
     }
 
     fn save_settings(&mut self, settings: &Settings) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "INSERT INTO settings (id, channel, notifications) VALUES (1, ?1, ?2)
-                 ON CONFLICT (id) DO UPDATE SET channel = ?1, notifications = ?2",
-                params![settings.channel, i64::from(settings.notifications)],
+        let tx = self.conn.transaction().map_err(raw)?;
+        tx.execute("DELETE FROM transform_instructions", [])
+            .map_err(raw)?;
+        for (name, text) in &settings.instructions {
+            tx.execute(
+                "INSERT INTO transform_instructions (name, instructions) VALUES (?1, ?2)",
+                params![name, text],
             )
             .map_err(raw)?;
-        Ok(())
+        }
+        tx.execute(
+            "INSERT INTO settings (id, channel, notifications, transforms_off)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT (id) DO UPDATE
+                 SET channel = ?1, notifications = ?2, transforms_off = ?3",
+            params![
+                settings.channel,
+                i64::from(settings.notifications),
+                settings.transforms_off.join("\n")
+            ],
+        )
+        .map_err(raw)?;
+        tx.commit().map_err(raw)
     }
 
     fn append_jobs(&mut self, jobs: &[Job]) -> Result<(), StoreError> {
@@ -672,6 +718,7 @@ struct SavedJob {
     uploaded_id: Option<String>,
     uploaded_url: Option<String>,
     failure_kind: Option<String>,
+    info_original_description: Option<String>,
 }
 
 impl SavedJob {
@@ -709,6 +756,7 @@ impl SavedJob {
             uploaded_id: row.get(28)?,
             uploaded_url: row.get(29)?,
             failure_kind: row.get(30)?,
+            info_original_description: row.get(31)?,
         })
     }
 
@@ -719,6 +767,7 @@ impl SavedJob {
                 video_id,
                 author: self.info_author.unwrap_or_default(),
                 description: self.info_description.unwrap_or_default(),
+                original_description: self.info_original_description,
                 duration: Duration::from_millis(self.info_duration_ms.unwrap_or(0) as u64),
                 width: self.info_width.unwrap_or(0),
                 height: self.info_height.unwrap_or(0),

@@ -722,3 +722,119 @@ fn retrying_a_failed_transform_does_not_fetch_again() {
     );
     assert_eq!(fetcher.fetched(), vec![FIRST], "Fetch isn't redone");
 }
+
+#[test]
+fn review_keeps_the_fetched_description_once_a_transform_changes_it() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store).with_transforms(["Translate", "Hashtags"]);
+    let mut fetcher = FakeFetcher::default();
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "hello"));
+    let mut transforms = [
+        FakeTransform::new("Translate"),
+        FakeTransform::new("Hashtags"),
+    ];
+    paste(&mut pipeline, FIRST);
+    let ready = tools_ready(&mut pipeline);
+    drive(&mut pipeline, &mut fetcher, &mut transforms, ready);
+
+    let info = pipeline.read_model().queue[0].info.clone().unwrap();
+    assert_eq!(info.description, "hello [Translate] [Hashtags]");
+    assert_eq!(info.original_description.as_deref(), Some("hello"));
+}
+
+#[test]
+fn continue_without_skips_a_failed_transform_and_runs_the_next() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store).with_transforms(["Translate", "Hashtags"]);
+    let mut fetcher = FakeFetcher::default();
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "hello"));
+    let mut transforms = [
+        FakeTransform::new("Translate"),
+        FakeTransform::new("Hashtags"),
+    ];
+    transforms[0].fail_with("claude: command not found");
+    paste(&mut pipeline, FIRST);
+    let ready = tools_ready(&mut pipeline);
+    drive(&mut pipeline, &mut fetcher, &mut transforms, ready);
+    assert_eq!(pipeline.read_model().queue[0].status, JobStatus::Failed);
+
+    let skipped = pipeline.execute(Command::SkipTransform(JobId(1)));
+    drive(&mut pipeline, &mut fetcher, &mut transforms, skipped);
+
+    let job = &pipeline.read_model().queue[0];
+    assert_eq!(job.status, JobStatus::ReadyForReview);
+    assert_eq!(job.failure, None);
+    assert_eq!(job.info.as_ref().unwrap().description, "hello [Hashtags]");
+}
+
+#[test]
+fn a_transform_turned_off_is_skipped() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store).with_transforms(["Translate", "Hashtags"]);
+    pipeline.execute(Command::SetTransformEnabled {
+        name: "Translate".into(),
+        enabled: false,
+    });
+    let mut fetcher = FakeFetcher::default();
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "hello"));
+    let mut transforms = [
+        FakeTransform::new("Translate"),
+        FakeTransform::new("Hashtags"),
+    ];
+    paste(&mut pipeline, FIRST);
+    let ready = tools_ready(&mut pipeline);
+    drive(&mut pipeline, &mut fetcher, &mut transforms, ready);
+
+    let job = &pipeline.read_model().queue[0];
+    assert_eq!(job.info.as_ref().unwrap().description, "hello [Hashtags]");
+    assert_eq!(
+        open(&store).read_model().settings.transforms_off,
+        ["Translate"],
+        "saved"
+    );
+
+    pipeline.execute(Command::SetTransformEnabled {
+        name: "Translate".into(),
+        enabled: true,
+    });
+    assert!(pipeline.read_model().settings.transforms_off.is_empty());
+}
+
+#[test]
+fn a_transform_gets_the_owners_instructions_for_it() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store).with_transforms(["Translate", "Hashtags"]);
+    pipeline.execute(Command::SetTransformInstructions {
+        name: "Hashtags".into(),
+        instructions: "  Always include #ខ្មែរ  ".into(),
+    });
+    let mut fetcher = FakeFetcher::default();
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "hello"));
+    let mut transforms = [
+        FakeTransform::new("Translate"),
+        FakeTransform::new("Hashtags"),
+    ];
+    paste(&mut pipeline, FIRST);
+    let ready = tools_ready(&mut pipeline);
+    let events = drive(&mut pipeline, &mut fetcher, &mut transforms, ready);
+
+    let instructions: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TransformRequested(r) => Some(r.input.instructions.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(instructions, ["", "Always include #ខ្មែរ"]);
+    assert_eq!(
+        open(&store).read_model().settings.instructions["Hashtags"],
+        "Always include #ខ្មែរ",
+        "saved"
+    );
+
+    pipeline.execute(Command::SetTransformInstructions {
+        name: "Hashtags".into(),
+        instructions: " ".into(),
+    });
+    assert!(pipeline.read_model().settings.instructions.is_empty());
+}

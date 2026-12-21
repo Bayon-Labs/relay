@@ -22,6 +22,8 @@ pub struct TransformInput {
     pub file: PathBuf,
     pub description: String,
     pub language: Language,
+    /// The Owner's Instructions for this Transform; empty if none.
+    pub instructions: String,
 }
 
 /// What a Transform changed. `None` keeps the input as it was.
@@ -42,14 +44,23 @@ pub struct TransformProgress {
 /// A Transform failure, carrying the raw error for "Show details".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransformError {
+    /// Why it failed, in plain language, when the Transform can tell.
+    pub cause: Option<String>,
     pub details: String,
 }
 
 impl TransformError {
     pub fn new(details: impl Into<String>) -> Self {
         Self {
+            cause: None,
             details: details.into(),
         }
+    }
+
+    /// Adds the plain-language cause the Owner sees.
+    pub fn with_cause(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(cause.into());
+        self
     }
 }
 

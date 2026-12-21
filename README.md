@@ -41,9 +41,16 @@ Real downloads from TikTok and YouTube are ignored by default:
 cargo test -p vidpipe-fetcher-ytdlp --test real_fetch -- --ignored
 ```
 
+A real Translate call through your Claude Code login is ignored too:
+
+```bash
+cargo test -p vidpipe-engine-claude --test contract -- --ignored
+```
+
 ## Layout
 
 - `crates/core`: all domain behaviour, no UI. Commands in, a read model and events out; the outside world only through port traits (Store, Fetcher, Publisher, Secrets, LibraryFiles, Clock, Notifier).
 - `crates/store-sqlite`, `fetcher-ytdlp`, `publisher-facebook`, `secrets-keychain`, `library-fs`, `notifier-macos`: one adapter per port.
+- `crates/engine-claude`: Claude Code as a CLI Agent Engine, running the Translate and Hashtags Transforms with `claude -p`, and reading your Claude 5-hour and weekly usage.
 - `crates/app`: the GPUI app, which renders the read model and sends commands. `crates/app/macos` holds the bundling script and the icon.
 - `docs/adr`: decisions. `docs/agents`: conventions for coding agents.

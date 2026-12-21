@@ -80,6 +80,12 @@ fn settings_are_none_until_saved_then_restored_after_reopening() {
     let settings = Settings {
         channel: Some("owner".into()),
         notifications: false,
+        transforms_off: vec!["Translate".into(), "Hashtags".into()],
+        instructions: [(
+            "Hashtags".to_owned(),
+            "Always include #ខ្មែរ\nNo emoji".to_owned(),
+        )]
+        .into(),
     };
     store.save_settings(&settings).unwrap();
     store
@@ -95,6 +101,12 @@ fn settings_are_none_until_saved_then_restored_after_reopening() {
         Some(Settings {
             channel: None,
             notifications: false,
+            transforms_off: vec!["Translate".into(), "Hashtags".into()],
+            instructions: [(
+                "Hashtags".to_owned(),
+                "Always include #ខ្មែរ\nNo emoji".to_owned()
+            )]
+            .into(),
         })
     );
 }

@@ -72,6 +72,14 @@ _Avoid_: Phase, step
 A **Stage** between Fetch and **Review** that adapts the video, its **Description** or its **Cover** for the **Page**'s Khmer-speaking audience, such as a dub or a translation.
 _Avoid_: Filter, plugin, processor
 
+**Instructions**:
+The **Owner**'s standing guidance for one **Transform**, such as a tone or a hashtag to always include, followed on every **Job**.
+_Avoid_: Prompt, settings
+
+**Rewrite**:
+At **Review**, the **Owner** tells the **Engine** how to change the **Description** ("make it shorter") and the new text replaces it, as an edit would.
+_Avoid_: Regenerate, re-prompt
+
 **Engine**:
 What runs a **Transform**: either a **Local Model** or a **CLI Agent**, chosen per **Transform** by the **Owner**.
 _Avoid_: Provider, backend, AI

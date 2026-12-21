@@ -114,6 +114,9 @@ pub struct VideoInfo {
     pub author: String,
     /// The full Description, hashtags included. Transforms may change it.
     pub description: String,
+    /// The Description as fetched, kept once a Transform changes it so
+    /// Review can show it next to the new one.
+    pub original_description: Option<String>,
     pub duration: Duration,
     pub width: u32,
     pub height: u32,

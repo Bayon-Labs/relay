@@ -31,6 +31,7 @@ fn job(id: u64, video_id: &str, published: Option<u64>) -> Job {
         format!("https://www.tiktok.com/@owner/video/{video_id}"),
     );
     job.info = Some(VideoInfo {
+        original_description: None,
         video_id: video_id.into(),
         author: "owner".into(),
         description: "A video".into(),

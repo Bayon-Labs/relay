@@ -17,6 +17,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use vidpipe_core::{Failure, Pipeline, Tool, Transform};
+use vidpipe_engine_claude::{ClaudeCode, Hashtags, Translate};
 use vidpipe_fetcher_ytdlp::fetch::{FetchStopper, YtDlpFetcher};
 use vidpipe_fetcher_ytdlp::tools::ManagedTools;
 use vidpipe_library_fs::DiskLibrary;
@@ -38,8 +39,11 @@ fn main() {
             cx.activate(true);
 
             // The Transforms each Job runs between Fetch and Review, in order.
-            // None in v1.
-            let transforms: Vec<Box<dyn Transform>> = Vec::new();
+            let claude = ClaudeCode::default();
+            let transforms: Vec<Box<dyn Transform>> = vec![
+                Box::new(Translate(claude.clone())),
+                Box::new(Hashtags(claude.clone())),
+            ];
             let names: Vec<String> = transforms.iter().map(|t| t.name().to_owned()).collect();
             let pipeline = open_pipeline().map(|p| {
                 p.with_transforms(names)
@@ -66,7 +70,8 @@ fn main() {
                 )
             });
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                // Opens in macOS full screen; the green button makes it a window.
+                window_bounds: Some(WindowBounds::Fullscreen(Bounds::centered(
                     None,
                     size(px(1280.), px(800.)),
                     cx,
@@ -81,7 +86,8 @@ fn main() {
             cx.open_window(options, |window, cx| {
                 // vidpipe is dark mode only, whatever the system appearance is.
                 theme::apply(window, cx);
-                let workspace = cx.new(|cx| Workspace::new(pipeline, tools, jobs, window, cx));
+                let workspace =
+                    cx.new(|cx| Workspace::new(pipeline, tools, jobs, claude, window, cx));
                 cx.new(|cx| Root::new(workspace, window, cx))
             })
             .detach_and_log_err(cx);

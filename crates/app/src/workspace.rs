@@ -32,13 +32,16 @@ use crate::theme::{GAP, Palette};
 use crate::tools_view::{ToolsWorker, render_tools_progress, render_tools_settings};
 use crate::ui::{self, placeholder, titled_card};
 
+mod claude_settings;
 mod facebook_settings;
 mod general_settings;
 mod history_view;
 mod library_settings;
+mod rewrite;
 mod schedule_picker;
 mod stats_view;
 
+use claude_settings::ClaudeSettings;
 use facebook_settings::FacebookSettings;
 use general_settings::GeneralSettings;
 use history_view::HistoryView;
@@ -83,6 +86,8 @@ pub struct Workspace {
     tools: ToolsWorker,
     facebook_settings: FacebookSettings,
     general_settings: GeneralSettings,
+    claude_settings: ClaudeSettings,
+    versions: rewrite::Versions,
     jobs: JobWorker,
     history: HistoryView,
     /// The Stats view's buckets: day, week or month.
@@ -105,6 +110,7 @@ impl Workspace {
         pipeline: Result<Pipeline<SqliteStore>, Failure>,
         tools: ManagedTools,
         jobs: JobWorker,
+        claude: vidpipe_engine_claude::ClaudeCode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -122,6 +128,7 @@ impl Workspace {
             .unwrap_or_default();
         let general_settings = GeneralSettings::new(&settings, window, cx);
         let history = HistoryView::new(window, cx);
+        let claude_settings = ClaudeSettings::new(claude, &settings, window, cx);
         let links =
             cx.new(|cx| InputState::new(window, cx).placeholder("Paste TikTok or YouTube links…"));
         let _links_entered = cx.subscribe_in(
@@ -145,6 +152,8 @@ impl Workspace {
             tools: ToolsWorker::new(tools),
             facebook_settings,
             general_settings,
+            claude_settings,
+            versions: Default::default(),
             jobs,
             history,
             shown_details: Default::default(),
@@ -168,6 +177,7 @@ impl Workspace {
         .detach();
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
+        this.refresh_claude_account(cx);
         // Measure the Library against its size cap on every launch.
         this.send(Command::CheckLibrary, cx);
         this
@@ -440,7 +450,10 @@ impl Workspace {
         let preview = self.preview.as_ref().map(|(_, player)| player.clone());
         let shown = model.and_then(|m| Some((m, self.shown_job(m)?)));
         let details = match shown {
-            Some((model, job)) => render_job_details(job, model, self.now(), editor, preview, cx),
+            Some((model, job)) => {
+                let rewrite = self.render_rewrite(job, cx);
+                render_job_details(job, model, self.now(), editor, rewrite, preview, cx)
+            }
             None => placeholder("Select a Job."),
         };
         let details_title = shown.map_or_else(|| "Details".into(), |(_, job)| video_label(job));
@@ -514,6 +527,7 @@ impl Workspace {
             Section::Stats => self.render_stats(model, cx),
             Section::Settings => {
                 let general = self.render_general_settings(&model.settings, cx);
+                let claude = self.render_claude_settings(&model.settings, cx);
                 let facebook = self.render_facebook_settings(&model.facebook, cx);
                 let library = library_settings::render_library_settings(&model.library, cx);
                 let tools = render_tools_settings(&model.tools, cx);
@@ -540,7 +554,8 @@ impl Workspace {
                                     .flex_1()
                                     .min_w_0()
                                     .gap(GAP)
-                                    .child(titled_card("Facebook", None, facebook)),
+                                    .child(titled_card("Facebook", None, facebook))
+                                    .child(titled_card("Claude", None, claude)),
                             ),
                     )
                     .into_any_element()

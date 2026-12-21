@@ -1,0 +1,15 @@
+[package]
+name = "vidpipe-engine-claude"
+description = "Claude Code as a CLI Agent Engine for the vidpipe core: the Translate and Hashtags Transforms, and the Owner's Claude usage limits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+vidpipe-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

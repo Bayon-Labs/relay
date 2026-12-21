@@ -111,6 +111,7 @@ fn info(video_id: &str) -> VideoInfo {
         video_id: video_id.into(),
         author: "scout2015".into(),
         description: "霸道总裁 第1集 #短剧 ❤️".into(),
+        original_description: Some("原文".into()),
         duration: Duration::from_millis(10_500),
         width: 720,
         height: 1280,

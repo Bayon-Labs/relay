@@ -181,6 +181,7 @@ fn the_channel_handle_is_saved_without_its_at_sign() {
     let expected = Settings {
         channel: Some("owner".into()),
         notifications: true,
+        ..Settings::default()
     };
     assert_eq!(pipeline.read_model().settings, expected);
     assert_eq!(world.open().read_model().settings, expected);

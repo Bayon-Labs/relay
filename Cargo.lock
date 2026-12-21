@@ -6799,6 +6799,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "vidpipe-core",
+ "vidpipe-engine-claude",
  "vidpipe-fetcher-ytdlp",
  "vidpipe-library-fs",
  "vidpipe-notifier-macos",
@@ -6813,6 +6814,16 @@ version = "0.1.0"
 dependencies = [
  "jiff 1.1.1",
  "url",
+]
+
+[[package]]
+name = "vidpipe-engine-claude"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vidpipe-core",
 ]
 
 [[package]]

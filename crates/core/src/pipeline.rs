@@ -54,6 +54,10 @@ pub enum Command {
     RecordTransform(TransformReport),
     /// The Owner pressed Retry on a failed Job: run its failed Stage again.
     RetryJob(JobId),
+    /// The Owner pressed Continue without on a Job whose Transform failed:
+    /// skip that Transform and carry on with the video and Description as
+    /// they are.
+    SkipTransform(JobId),
     /// The Owner pressed Update tools & retry: update the tools, then fetch
     /// every Job whose download tool broke again.
     UpdateToolsAndRetry,
@@ -114,6 +118,11 @@ pub enum Command {
     SetChannel { handle: String },
     /// The Owner turned notifications on or off.
     SetNotifications { enabled: bool },
+    /// The Owner turned the Transform named `name` on or off.
+    SetTransformEnabled { name: String, enabled: bool },
+    /// The Owner saved Instructions for the Transform named `name`; blank
+    /// clears them.
+    SetTransformInstructions { name: String, instructions: String },
 }
 
 /// What changed after a [`Command`].
@@ -603,6 +612,7 @@ impl<S: Store> Pipeline<S> {
             Command::RecordFetch(report) => self.record_fetch(report),
             Command::RecordTransform(report) => self.record_transform(report),
             Command::RetryJob(id) => self.retry_job(id),
+            Command::SkipTransform(id) => self.skip_transform(id),
             Command::UpdateToolsAndRetry => self.update_tools_and_retry(),
             Command::ConnectionRestored => self.connection_restored(),
             Command::EditDescription { job, description } => {
@@ -648,6 +658,22 @@ impl<S: Store> Pipeline<S> {
                 notifications: enabled,
                 ..self.model.settings.clone()
             }),
+            Command::SetTransformEnabled { name, enabled } => {
+                let mut settings = self.model.settings.clone();
+                settings.transforms_off.retain(|n| *n != name);
+                if !enabled {
+                    settings.transforms_off.push(name);
+                }
+                self.save_settings(settings)
+            }
+            Command::SetTransformInstructions { name, instructions } => {
+                let mut settings = self.model.settings.clone();
+                match instructions.trim() {
+                    "" => settings.instructions.remove(&name),
+                    text => settings.instructions.insert(name, text.to_owned()),
+                };
+                self.save_settings(settings)
+            }
         }
     }
 
@@ -719,6 +745,12 @@ impl<S: Store> Pipeline<S> {
                         file: info.file.clone(),
                         description: info.description.clone(),
                         language: info.language,
+                        instructions: self
+                            .transforms
+                            .get(transform)
+                            .and_then(|name| self.model.settings.instructions.get(name))
+                            .cloned()
+                            .unwrap_or_default(),
                     },
                 })
             }
@@ -771,17 +803,19 @@ impl<S: Store> Pipeline<S> {
 
     /// The Job at `index` finished its Stage: move it to the next one.
     fn advance(&mut self, index: usize) -> Vec<Event> {
-        let transforms = self.transforms.len();
+        let off = &self.model.settings.transforms_off;
+        let on = |i: &usize| !off.contains(&self.transforms[*i]);
         let job = &mut self.model.queue[index];
-        let next = match job.stage {
-            Stage::Fetch => Stage::Transform(0),
-            Stage::Transform(i) => Stage::Transform(i + 1),
-            Stage::Review | Stage::Publish => job.stage,
+        let from = match job.stage {
+            Stage::Fetch => 0,
+            Stage::Transform(i) => i + 1,
+            Stage::Review | Stage::Publish => usize::MAX,
         };
-        job.stage = match next {
-            Stage::Transform(i) if i >= transforms => Stage::Review,
-            other => other,
-        };
+        if from != usize::MAX {
+            job.stage = (from..self.transforms.len())
+                .find(on)
+                .map_or(Stage::Review, Stage::Transform);
+        }
         job.download = None;
         job.status = if job.stage == Stage::Review {
             JobStatus::ReadyForReview
@@ -935,7 +969,8 @@ impl<S: Store> Pipeline<S> {
                         info.file = file;
                     }
                     if let Some(description) = output.description {
-                        info.description = description;
+                        let fetched = std::mem::replace(&mut info.description, description);
+                        info.original_description.get_or_insert(fetched);
                     }
                 }
                 self.advance(index)
@@ -1011,6 +1046,19 @@ impl<S: Store> Pipeline<S> {
         let mut events = vec![Event::JobChanged(job.id)];
         events.extend(self.save(index));
         events
+    }
+
+    /// Moves a Job whose Transform failed on past that Transform.
+    fn skip_transform(&mut self, id: JobId) -> Vec<Event> {
+        let Some(index) = self.job_index(id) else {
+            return Vec::new();
+        };
+        let job = &mut self.model.queue[index];
+        if job.status != JobStatus::Failed || !matches!(job.stage, Stage::Transform(_)) {
+            return Vec::new();
+        }
+        job.failure = None;
+        self.advance(index)
     }
 
     /// Starts a tools update and retries every Job whose download tool
@@ -1606,6 +1654,7 @@ fn video_info(video: FetchedVideo) -> VideoInfo {
         } else {
             video.description
         },
+        original_description: None,
         duration: video.duration,
         width: video.width,
         height: video.height,

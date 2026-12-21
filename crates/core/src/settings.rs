@@ -7,6 +7,11 @@ pub struct Settings {
     /// Whether macOS notifications fire when a Job is ready for Review, is
     /// published or fails.
     pub notifications: bool,
+    /// The names of the Transforms the Owner turned off. New Jobs skip them.
+    pub transforms_off: Vec<String>,
+    /// The Owner's Instructions for each Transform, by name: extra guidance
+    /// it follows on every Job. A Transform without any has no entry.
+    pub instructions: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -14,6 +19,8 @@ impl Default for Settings {
         Self {
             channel: None,
             notifications: true,
+            transforms_off: Vec::new(),
+            instructions: Default::default(),
         }
     }
 }

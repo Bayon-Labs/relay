@@ -293,6 +293,7 @@ pub fn render_job_details(
     model: &ReadModel,
     now: SystemTime,
     description: Option<&Entity<TextareaState>>,
+    rewrite: Option<AnyElement>,
     preview: Option<Entity<crate::player::InlinePlayer>>,
     cx: &Context<Workspace>,
 ) -> AnyElement {
@@ -332,15 +333,34 @@ pub fn render_job_details(
                 )
                 .child(ui::label(format!("{} {}.", failure.cause, failure.action)))
                 .child(
-                    h_flex().child(
-                        Button::new("retry-job")
-                            .xsmall()
-                            .outline()
-                            .label("Retry")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.send(Command::RetryJob(id), cx)
-                            })),
-                    ),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("retry-job")
+                                .xsmall()
+                                .outline()
+                                .label("Retry")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.send(Command::RetryJob(id), cx)
+                                })),
+                        )
+                        .when(
+                            matches!(job.stage, Stage::Transform(_))
+                                && job.status == JobStatus::Failed,
+                            |this| {
+                                this.child(
+                                    Button::new("skip-transform")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Continue without")
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.send(Command::SkipTransform(id), cx)
+                                            },
+                                        )),
+                                )
+                            },
+                        ),
                 ),
         );
     }
@@ -433,6 +453,11 @@ pub fn render_job_details(
         .when_some(preview, |this, player| this.child(player))
         .child(ui::field_label("Description"))
         .child(description_view)
+        .children(rewrite)
+        .when_some(info.original_description.clone(), |this, original| {
+            this.child(ui::field_label("Original"))
+                .child(div().text_xs().text_color(Palette::muted()).child(original))
+        })
         .child(
             v_flex()
                 .gap_1()

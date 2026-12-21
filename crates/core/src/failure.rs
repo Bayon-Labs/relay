@@ -189,8 +189,10 @@ impl Failure {
     pub(crate) fn transform_failed(name: &str, error: TransformError) -> Self {
         Self {
             title: format!("{name} failed"),
-            cause: format!("The {name} Transform couldn't finish this video."),
-            action: "Retry".into(),
+            cause: error
+                .cause
+                .unwrap_or_else(|| format!("The {name} Transform couldn't finish this video.")),
+            action: "Retry, or Continue without it".into(),
             kind: FailureKind::Other,
             details: error.details,
         }

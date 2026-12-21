@@ -31,6 +31,9 @@ crates/
                  port (every call fails off macOS).
   notifier-macos/  vidpipe-notifier-macos: macOS notifications adapter for the `Notifier`
                  port (shows nothing off macOS).
+  engine-claude/  vidpipe-engine-claude: Claude Code (`claude -p`) as a CLI Agent Engine:
+                 the Translate and Hashtags Transforms, and the Owner's usage limits.
+                 Contract tests run a fake `claude` printing recorded stream-json.
   app/           vidpipe-app: thin GPUI app (binary `vidpipe`). Renders the read model,
                  sends commands. No domain logic.
 ```
