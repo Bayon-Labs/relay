@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use vidpipe_core::{Language, Transform, TransformInput, TransformOutput};
-use vidpipe_engine_claude::{ClaudeCode, Hashtags, Translate};
+use vidpipe_engine_claude::{ClaudeCode, Hashtags, Resets, Translate};
 
 /// A fake `claude` in `dir` that runs `body` (sh).
 fn fake(dir: &Path, body: &str) -> PathBuf {
@@ -55,8 +55,8 @@ fn translate_returns_the_reply_and_records_the_usage_limits() {
     assert_eq!(limits.five_hour.used_percent, 0.0);
     assert!((limits.seven_day.used_percent - 74.0).abs() < 1e-9);
     assert_eq!(
-        limits.seven_day.resets_at,
-        UNIX_EPOCH + Duration::from_secs(1_797_951_600)
+        limits.seven_day.resets,
+        Resets::At(UNIX_EPOCH + Duration::from_secs(1_797_951_600))
     );
 }
 
@@ -120,10 +120,12 @@ fn no_answer_is_a_failure() {
 }
 
 #[test]
-fn checking_the_limits_makes_a_call_and_returns_them() {
+fn checking_the_limits_reads_the_usage_report() {
     let dir = tempfile::tempdir().unwrap();
-    let claude = ClaudeCode::new(printing(dir.path(), "translate.jsonl"));
+    let claude = ClaudeCode::new(printing(dir.path(), "usage.jsonl"));
     let limits = claude.check_limits().unwrap();
+    assert_eq!(limits.five_hour.used_percent, 62.0);
+    assert_eq!(limits.seven_day.used_percent, 45.0);
     assert_eq!(Some(limits), claude.limits());
 }
 
@@ -166,4 +168,12 @@ fn the_instructions_reach_claude_in_the_system_prompt() {
     input.instructions = "Playful tone".into();
     let out = Translate(claude).run(&input, &mut |_| {}).unwrap();
     assert!(out.description.unwrap().contains("Playful tone"));
+}
+
+/// The installed Claude Code's real `/usage`. Free: no model call.
+#[test]
+#[ignore = "runs the real Claude Code"]
+fn a_real_usage_check() {
+    let limits = ClaudeCode::default().check_limits().unwrap();
+    assert!((0.0..=100.0).contains(&limits.seven_day.used_percent));
 }

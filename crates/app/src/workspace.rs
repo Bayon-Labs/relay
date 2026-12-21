@@ -178,6 +178,20 @@ impl Workspace {
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
         this.refresh_claude_account(cx);
+        // Claude usage on launch and every 5 minutes: /usage is free.
+        this.refresh_claude_limits(cx);
+        cx.spawn(async move |workspace, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(300))
+                    .await;
+                let polled = workspace.update(cx, |this, cx| this.refresh_claude_limits(cx));
+                if polled.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         // Measure the Library against its size cap on every launch.
         this.send(Command::CheckLibrary, cx);
         this
@@ -327,6 +341,7 @@ impl Workspace {
                     .child(link_field)
                     .child(h_flex().gap_1().children(tabs))
                     .child(div().flex_1())
+                    .child(self.render_claude_button(cx))
                     .child(self.render_account_chip(model, cx)),
             )
             .into_any_element()

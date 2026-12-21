@@ -4,8 +4,9 @@
 //!
 //! The contract is Claude Code's `--output-format stream-json` output: the
 //! `result` line carries the answer, the `rate_limit_event` line the limits.
-//! That event isn't documented; if its shape changes, the limits read as
-//! unknown and the Transforms keep working.
+//! Checking the limits on demand runs `/usage` instead, which is free, and
+//! reads its two limit lines. Neither is documented; if either changes, the
+//! limits read as unknown and the Transforms keep working.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,15 @@ pub struct Limits {
 pub struct Window {
     /// How much of the window is used, 0 to 100.
     pub used_percent: f64,
-    pub resets_at: SystemTime,
+    pub resets: Resets,
+}
+
+/// When a usage window resets.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resets {
+    At(SystemTime),
+    /// As `/usage` words it, such as "Dec 22 at 12am".
+    Text(String),
 }
 
 /// Why a call failed: a plain-language cause for the Owner, and the raw
@@ -113,12 +122,16 @@ impl ClaudeCode {
         parse_account(&text).ok_or_else(|| failed(text.into_owned()))
     }
 
+    /// Reads the limits now with Claude Code's `/usage`, which makes no
+    /// model call and costs nothing.
     pub fn check_limits(&self) -> Result<Limits, EngineError> {
-        self.ask("Reply with the single word ok.", "ok")?;
-        self.limits().ok_or_else(|| EngineError {
-            cause: "Claude Code didn't report its usage limits.".into(),
-            details: "no rate_limit_event in the stream-json output".into(),
-        })
+        let text = self.ask("", "/usage")?;
+        let limits = parse_usage(&text).ok_or_else(|| EngineError {
+            cause: "Claude Code's usage report has changed, so Relay can't read it.".into(),
+            details: text,
+        })?;
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = Some(limits.clone());
+        Ok(limits)
     }
 
     /// Asks Claude, with no tools, `system` as its instructions and `input`
@@ -322,7 +335,7 @@ impl RawWindow {
     fn window(&self) -> Window {
         Window {
             used_percent: used_percent(self.utilization),
-            resets_at: UNIX_EPOCH + Duration::from_secs(self.resets_at),
+            resets: Resets::At(UNIX_EPOCH + Duration::from_secs(self.resets_at)),
         }
     }
 }
@@ -366,6 +379,34 @@ fn parse_stream(stdout: &str) -> Parsed {
         }
     }
     parsed
+}
+
+/// Reads the 5-hour and weekly lines of `/usage`'s report:
+///
+/// ```text
+/// Current session: 62% used · 4h 32m of 5h · resets Dec 22 at 12am (Asia/Phnom_Penh)
+/// Current week (all models): 45% used · day 3 of 7 · resets Dec 26 at 9pm (Asia/Phnom_Penh)
+/// ```
+fn parse_usage(text: &str) -> Option<Limits> {
+    let window = |prefix: &str| {
+        let line = text.lines().find(|l| l.trim_start().starts_with(prefix))?;
+        let (_, rest) = line.split_once(':')?;
+        let (percent, _) = rest.split_once("% used")?;
+        let used_percent: f64 = percent.trim().parse().ok()?;
+        let resets = line
+            .split_once("resets ")
+            .map(|(_, r)| r.split(" (").next().unwrap_or(r).trim().to_owned())
+            .unwrap_or_default();
+        Some(Window {
+            used_percent: used_percent.clamp(0.0, 100.0),
+            resets: Resets::Text(resets),
+        })
+    };
+    Some(Limits {
+        five_hour: window("Current session")?,
+        seven_day: window("Current week")?,
+        checked_at: SystemTime::now(),
+    })
 }
 
 /// The Claude account Claude Code is logged in to.
@@ -516,6 +557,26 @@ fn hashtags(reply: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usage_report_is_read() {
+        let text = "You are currently using your subscription\n\n\
+            Current session: 62% used · 4h 32m of 5h · resets Dec 22 at 12am (Asia/Phnom_Penh)\n\
+            Current week (all models): 45% used · day 3 of 7 · resets Dec 26 at 9pm (Asia/Phnom_Penh)\n\
+            \nLast 24h · 352 requests · 3 sessions\n  80%  Start fresh";
+        let limits = parse_usage(text).unwrap();
+        assert_eq!(limits.five_hour.used_percent, 62.0);
+        assert_eq!(
+            limits.five_hour.resets,
+            Resets::Text("Dec 22 at 12am".into())
+        );
+        assert_eq!(limits.seven_day.used_percent, 45.0);
+        assert_eq!(
+            limits.seven_day.resets,
+            Resets::Text("Dec 26 at 9pm".into())
+        );
+        assert_eq!(parse_usage("Something else entirely"), None);
+    }
 
     #[test]
     fn the_account_reads_as_plan_and_organization() {

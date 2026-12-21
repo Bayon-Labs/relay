@@ -8,14 +8,15 @@
 
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _,
+    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::popover::Popover;
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{Command, Settings};
-use vidpipe_engine_claude::{ClaudeCode, HASHTAGS, TRANSLATE, Window as UsageWindow};
+use vidpipe_engine_claude::{ClaudeCode, HASHTAGS, Resets, TRANSLATE, Window as UsageWindow};
 
 use super::Workspace;
 use super::history_view::local_time;
@@ -102,7 +103,7 @@ impl Workspace {
         .detach();
     }
 
-    fn refresh_claude_limits(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_claude_limits(&mut self, cx: &mut Context<Self>) {
         self.refresh_claude_account(cx);
         if self.claude_settings.checking {
             return;
@@ -182,22 +183,6 @@ impl Workspace {
                                 ),
                         )
                 });
-        let account = state
-            .account
-            .clone()
-            .unwrap_or_else(|| "Checking…".to_owned());
-        let limits = state.claude.limits();
-        let refresh = Button::new("refresh-claude")
-            .xsmall()
-            .ghost()
-            .icon(IconName::Redo)
-            .label(if state.checking {
-                "Checking…"
-            } else {
-                "Refresh"
-            })
-            .disabled(state.checking)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_claude_limits(cx)));
         v_flex()
             .gap_4()
             .child(
@@ -210,39 +195,90 @@ impl Workspace {
                          Jobs that haven't reached that Transform yet.",
                     )),
             )
+            .child(self.render_claude_usage("settings", cx))
+            .into_any_element()
+    }
+
+    /// The account Claude Code uses and its usage limits, with Refresh. In
+    /// Settings and in the top bar's Claude popover; `place` keeps their
+    /// element IDs apart.
+    pub(super) fn render_claude_usage(&self, place: &str, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let state = &self.claude_settings;
+        let account = state
+            .account
+            .clone()
+            .unwrap_or_else(|| "Checking…".to_owned());
+        let limits = state.claude.limits();
+        let refresh = Button::new(SharedString::from(format!("refresh-claude-{place}")))
+            .xsmall()
+            .ghost()
+            .icon(IconName::Redo)
+            .label(if state.checking {
+                "Checking…"
+            } else {
+                "Refresh"
+            })
+            .disabled(state.checking)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_claude_limits(cx)));
+        v_flex()
+            .gap_2()
             .child(
-                v_flex()
-                    .gap_2()
+                h_flex()
+                    .justify_between()
+                    .child(ui::field_label("Usage limits"))
+                    .child(refresh),
+            )
+            .child(ui::fact("Account", account))
+            .when_some(limits.clone(), |this, limits| {
+                this.child(render_window("5-hour", &limits.five_hour))
+                    .child(render_window("Weekly", &limits.seven_day))
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .child(ui::field_label("Usage limits"))
-                            .child(refresh),
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("Checked {}", local_time(limits.checked_at))),
                     )
-                    .child(ui::fact("Account", account))
-                    .when_some(limits.clone(), |this, limits| {
-                        this.child(render_window("5-hour", &limits.five_hour))
-                            .child(render_window("Weekly", &limits.seven_day))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("Checked {}", local_time(limits.checked_at))),
-                            )
-                    })
-                    .when(limits.is_none(), |this| {
-                        this.child(div().text_xs().text_color(muted).child(
-                            "Not checked yet. Refresh asks Claude a one-word question, \
-                             which uses a sliver of the 5-hour limit.",
-                        ))
-                    })
-                    .when_some(state.error.clone(), |this, error| {
-                        this.child(div().text_xs().text_color(Palette::bad()).child(error))
-                    })
-                    .child(div().text_xs().text_color(muted).child(
-                        "This is the account the claude command in Terminal is logged in \
-                         to. To switch, run claude auth login.",
-                    )),
+            })
+            .when(limits.is_none(), |this| {
+                this.child(
+                    div().text_xs().text_color(muted).child(
+                        "Not checked yet. Refresh reads Claude Code's /usage, which is free.",
+                    ),
+                )
+            })
+            .when_some(state.error.clone(), |this, error| {
+                this.child(div().text_xs().text_color(Palette::bad()).child(error))
+            })
+            .child(div().text_xs().text_color(muted).child(
+                "This is the account the claude command in Terminal is logged in \
+                 to. To switch, run claude auth login.",
+            ))
+            .into_any_element()
+    }
+
+    /// The top bar's Claude button: this week's usage at a glance, and the
+    /// full usage panel in a popover.
+    pub(super) fn render_claude_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = match self.claude_settings.claude.limits() {
+            Some(l) => format!(
+                "Claude  {:.0}% · {:.0}%",
+                l.five_hour.used_percent, l.seven_day.used_percent
+            ),
+            None => "Claude".to_owned(),
+        };
+        Popover::new("claude-usage")
+            .anchor(gpui::Anchor::TopRight)
+            .trigger(
+                Button::new("claude-usage-button")
+                    .small()
+                    .ghost()
+                    .label(label),
+            )
+            .child(
+                div()
+                    .w(px(320.))
+                    .child(self.render_claude_usage("top-bar", cx)),
             )
             .into_any_element()
     }
@@ -262,11 +298,13 @@ fn render_window(name: &'static str, window: &UsageWindow) -> impl IntoElement {
                 .justify_between()
                 .text_xs()
                 .child(format!("{name}: {used:.0}% used"))
-                .child(
-                    div()
-                        .text_color(Palette::muted())
-                        .child(format!("resets {}", local_time(window.resets_at))),
-                ),
+                .child(div().text_color(Palette::muted()).child(format!(
+                    "resets {}",
+                    match &window.resets {
+                        Resets::At(at) => local_time(*at),
+                        Resets::Text(text) => text.clone(),
+                    }
+                ))),
         )
         .child(ui::meter((used / 100.0) as f32, color))
 }
