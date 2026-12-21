@@ -2,10 +2,13 @@
 //! hints and the hand-drawn charts (hatched bars, waffle grids, ring
 //! gauges). They only draw; colours and sizes come from [`crate::theme`].
 
+use std::ops::Range;
+
 use gpui::{
-    AnyElement, Div, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, Pixels, SharedString, Stateful, Styled as _, canvas, div, pattern_slash, point,
-    prelude::FluentBuilder as _, px, relative,
+    AnyElement, Div, ElementId, HighlightStyle, Hsla, InteractiveElement as _, InteractiveText,
+    IntoElement, ParentElement as _, PathBuilder, Pixels, SharedString, Stateful, Styled as _,
+    StyledText, UnderlineStyle, canvas, div, pattern_slash, point, prelude::FluentBuilder as _, px,
+    relative,
 };
 use gpui_component::{h_flex, v_flex};
 
@@ -124,7 +127,9 @@ pub fn key_hint(keys: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
         .px_1()
-        .text_xs()
+        // Fits inside a small (24px) input: 14px line + 2px border.
+        .text_size(px(10.))
+        .line_height(px(14.))
         .rounded(px(3.))
         .border_1()
         .border_color(Palette::border_strong())
@@ -420,4 +425,90 @@ pub fn field_label(text: impl Into<SharedString>) -> Div {
         .text_xs()
         .text_color(Palette::muted())
         .child(text.into())
+}
+
+/// `text` with every link in it underlined; ⌘-click opens the link.
+pub fn linked_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> InteractiveText {
+    let text: SharedString = text.into();
+    let links = find_links(&text);
+    let underline = HighlightStyle {
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let styled =
+        StyledText::new(text).with_highlights(links.iter().map(|(r, _)| (r.clone(), underline)));
+    let ranges = links.iter().map(|(r, _)| r.clone()).collect();
+    let urls: Vec<String> = links.into_iter().map(|(_, url)| url).collect();
+    InteractiveText::new(id, styled).on_click(ranges, move |i, window, cx| {
+        if window.modifiers().platform {
+            cx.open_url(&urls[i]);
+        }
+    })
+}
+
+/// Byte ranges of the links in `text`, each with the URL to open. A link is
+/// a word starting with http(s):// or a bare domain such as
+/// developers.facebook.com/apps.
+fn find_links(text: &str) -> Vec<(Range<usize>, String)> {
+    text.split(char::is_whitespace)
+        .filter_map(|word| {
+            let word = word
+                .trim_start_matches(['(', '"', '\''])
+                .trim_end_matches(['.', ',', ';', ':', ')', '!', '?', '"', '\'']);
+            let start = word.as_ptr() as usize - text.as_ptr() as usize;
+            let url = if word.starts_with("http://") || word.starts_with("https://") {
+                word.to_owned()
+            } else if is_domain(word.split('/').next().unwrap_or_default()) {
+                format!("https://{word}")
+            } else {
+                return None;
+            };
+            Some((start..start + word.len(), url))
+        })
+        .collect()
+}
+
+fn is_domain(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let tld = labels.last().copied().unwrap_or_default();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_links;
+
+    #[test]
+    fn finds_links() {
+        let text = "Go to developers.facebook.com/apps, then http://localhost:47863/cb. \
+                    Not e.g. or Settings > Basic. or 9.1-https://x.de or main.rs.";
+        let found: Vec<_> = find_links(text)
+            .into_iter()
+            .map(|(r, url)| (&text[r], url))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "developers.facebook.com/apps",
+                    "https://developers.facebook.com/apps".to_owned()
+                ),
+                (
+                    "http://localhost:47863/cb",
+                    "http://localhost:47863/cb".to_owned()
+                ),
+                ("main.rs", "https://main.rs".to_owned()),
+            ]
+        );
+    }
 }

@@ -8,12 +8,13 @@ use std::time::SystemTime;
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, div, img, prelude::FluentBuilder as _, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::date_picker::{DatePicker, DatePickerState};
 use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::progress::Progress;
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{
@@ -292,6 +293,7 @@ pub fn render_job_details(
     model: &ReadModel,
     now: SystemTime,
     description: Option<&Entity<TextareaState>>,
+    preview: Option<Entity<crate::player::InlinePlayer>>,
     cx: &Context<Workspace>,
 ) -> AnyElement {
     let mut details = v_flex()
@@ -304,7 +306,10 @@ pub fn render_job_details(
                 .gap_1()
                 .child(h_flex().child(ui::tag(stage_and_status(job, now), Palette::light_grey())))
                 .child(
-                    ui::label(job.source_url.clone())
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(ui::linked_text("job-source", job.source_url.clone()))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis(),
@@ -354,40 +359,6 @@ pub fn render_job_details(
     let Some(info) = &job.info else {
         return details.into_any_element();
     };
-    // The poster is shown at the video's own shape, letterboxed in black.
-    let poster_ratio = match info.aspect_ratio() {
-        r if r > 0.0 => r.min(1.2) as f32,
-        _ => 9. / 16.,
-    };
-    let file = info.file.clone();
-    let preview = h_flex()
-        .justify_center()
-        .id("preview")
-        .w_full()
-        .h(px(200.))
-        .flex_none()
-        .rounded(CONTROL_RADIUS)
-        .border_1()
-        .border_color(Palette::border())
-        .overflow_hidden()
-        .bg(Palette::canvas())
-        .cursor_pointer()
-        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&file)))
-        .when_some(info.poster.clone(), |this, poster| {
-            this.child(
-                img(poster)
-                    .h(px(200.))
-                    .w(px(200. * poster_ratio))
-                    .object_fit(ObjectFit::Contain),
-            )
-        });
-    let file = info.file.clone();
-    let play = Button::new("play-preview")
-        .small()
-        .outline()
-        .icon(IconName::Play)
-        .label("Play preview")
-        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&file)));
     let facts = [
         ("Author", format!("@{}", info.author)),
         ("Duration", format!("{:.1} s", info.duration.as_secs_f64())),
@@ -443,7 +414,7 @@ pub fn render_job_details(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(post.link.clone()),
+                            .child(ui::linked_text("post-link", post.link.clone())),
                     )
                     .child(
                         h_flex().child(
@@ -459,8 +430,7 @@ pub fn render_job_details(
                     ),
             )
         })
-        .child(preview)
-        .child(h_flex().child(play))
+        .when_some(preview, |this, player| this.child(player))
         .child(ui::field_label("Description"))
         .child(description_view)
         .child(
@@ -487,33 +457,51 @@ pub fn render_publish_controls(
     let id = job.id;
     let target = model.target_page(job).map(|p| p.id.clone());
     let busy = model.queue.iter().any(|j| j.status == JobStatus::Running);
-    let pages = model
+    // (label, page, chosen, available) for each Page, in the core's order.
+    let choices: Vec<(String, vidpipe_core::PageId, bool, bool)> = model
         .facebook
         .pages
         .iter()
-        .enumerate()
-        .map(|(index, page)| {
-            let page_id = page.id.clone();
+        .map(|page| {
             let default = model.facebook.default_page.as_ref() == Some(&page.id);
             let label = if default {
                 format!("{} (Default)", page.name)
             } else {
                 page.name.clone()
             };
-            if page.availability != PageAvailability::Available {
-                return ui::segment_disabled(("page", index), label);
+            let chosen = target.as_ref() == Some(&page.id);
+            let available = page.availability == PageAvailability::Available;
+            (label, page.id.clone(), chosen, available)
+        })
+        .collect();
+    let chosen_label = choices
+        .iter()
+        .find(|c| c.2)
+        .map_or_else(|| "Choose a Page".to_owned(), |c| c.0.clone());
+    let workspace = cx.entity().downgrade();
+    let pages = Button::new("page")
+        .small()
+        .outline()
+        .w_full()
+        .justify_between()
+        .label(chosen_label)
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, _, _| {
+            for (label, page, chosen, available) in choices.clone() {
+                let workspace = workspace.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(chosen)
+                        .disabled(!available)
+                        .on_click(move |_, _, cx| {
+                            let page = page.clone();
+                            let _ = workspace.update(cx, |this, cx| {
+                                this.send(Command::ChoosePage { job: id, page }, cx)
+                            });
+                        }),
+                );
             }
-            ui::segment(("page", index), label, target.as_ref() == Some(&page.id)).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.send(
-                        Command::ChoosePage {
-                            job: id,
-                            page: page_id.clone(),
-                        },
-                        cx,
-                    )
-                }),
-            )
+            menu
         });
     let no_pages = model.facebook.pages.is_empty();
     let duplicate = model.duplicate_of(job);
@@ -541,7 +529,7 @@ pub fn render_publish_controls(
                     .child("Connect Facebook in Settings to choose a Page."),
             )
         })
-        .child(ui::segmented().children(pages))
+        .when(!no_pages, |this| this.child(pages))
         .child(render_when(job, range, picker, cx))
         .when_some(plan, |this, plan| {
             this.child(

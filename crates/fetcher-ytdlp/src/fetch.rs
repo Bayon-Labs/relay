@@ -5,8 +5,9 @@
 //! are the contract; see `tests/fetch_contract.rs` and its fixtures.
 //!
 //! One run of yt-dlp does everything:
-//! - `-f FORMAT` picks the best single-file format that isn't TikTok's
-//!   watermarked "Download video" format.
+//! - `-f FORMAT` picks H.264 video plus AAC audio merged into an mp4 (YouTube,
+//!   which keeps HD only in separate streams), or else the best single-file
+//!   format that isn't TikTok's watermarked "Download video" format.
 //! - `--print-to-file %()j` writes the metadata before the download starts.
 //! - `--progress-template` prints machine-readable progress on stdout.
 //! - `-o <Library>/<video id>.<ext>` saves the file; `--continue` (the
@@ -26,9 +27,11 @@ use vidpipe_core::{FetchError, FetchErrorKind, FetchProgress, FetchedVideo, Fetc
 
 use crate::tools::ManagedTools;
 
-/// yt-dlp's format selector: the best format with both video and audio whose
-/// note doesn't mention a watermark (or that has no note at all).
-pub const FORMAT: &str = "b[format_note!*=?watermark]";
+/// yt-dlp's format selector: the best H.264 video stream (up to 1920 tall)
+/// with an AAC audio stream, for YouTube; otherwise (TikTok has no separate
+/// audio streams) the best format with both video and audio whose note
+/// doesn't mention a watermark (or that has no note at all).
+pub const FORMAT: &str = "bv*[vcodec^=avc1][height<=1920]+ba[ext=m4a]/b[format_note!*=?watermark]";
 
 /// The prefix of vidpipe's progress lines on yt-dlp's stdout.
 const PROGRESS_PREFIX: &str = "vidpipe-progress ";
@@ -82,6 +85,8 @@ struct Info {
     format_note: Option<String>,
     #[serde(default)]
     format_id: Option<String>,
+    #[serde(default)]
+    extractor_key: Option<String>,
 }
 
 impl VideoMetadata {
@@ -107,10 +112,18 @@ impl VideoMetadata {
             ));
         }
         let title = info.title.unwrap_or_default();
+        let description = info.description.unwrap_or_default();
+        // A YouTube title is the post's headline and its description the
+        // body; a TikTok description already is the whole post.
+        let description = match info.extractor_key.as_deref() {
+            Some("Youtube") => format!("{title}\n\n{description}").trim().to_owned(),
+            _ if description.is_empty() => title.clone(),
+            _ => description,
+        };
         Ok(Self {
             video_id: info.id,
             author: info.uploader.or(info.channel).unwrap_or_default(),
-            description: info.description.unwrap_or_else(|| title.clone()),
+            description,
             title,
             duration: Duration::from_secs_f64(info.duration.unwrap_or(0.0).max(0.0)),
             width: info.width.unwrap_or(0),
@@ -306,7 +319,8 @@ impl Fetcher for YtDlpFetcher {
                 "--newline",
                 "--no-colors",
             ])
-            .args(["--no-mtime", "-f", FORMAT, "--ffmpeg-location"])
+            .args(["--no-mtime", "-f", FORMAT, "--merge-output-format", "mp4"])
+            .arg("--ffmpeg-location")
             .arg(&self.ffmpeg)
             .arg("-o")
             .arg(&output)

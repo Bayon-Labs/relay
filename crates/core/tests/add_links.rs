@@ -124,7 +124,7 @@ fn text_with_no_tiktok_link_is_rejected_with_a_short_message() {
 
     let events = paste(
         &mut pipeline,
-        "hello https://www.youtube.com/watch?v=abc tiktok.com",
+        "hello https://www.youtube.com/watch?v=abc youtube.com/@someone tiktok.com",
     );
 
     assert!(pipeline.read_model().queue.is_empty());
@@ -132,7 +132,7 @@ fn text_with_no_tiktok_link_is_rejected_with_a_short_message() {
     assert_eq!(pipeline.read_model().notices, vec![Notice::NoTikTokLink]);
     assert_eq!(
         Notice::NoTikTokLink.message(),
-        "No TikTok link found in the pasted text."
+        "No TikTok or YouTube link found in the pasted text."
     );
 }
 
@@ -289,4 +289,33 @@ fn when_the_saved_queue_cannot_be_read_opening_fails_in_plain_language() {
 
     assert_eq!(failure.title, "Couldn't load the Queue");
     assert_eq!(failure.details, "database disk image is malformed");
+}
+
+#[test]
+fn youtube_links_are_accepted_and_tidied_to_a_watch_link() {
+    let mut pipeline = Pipeline::open(InMemoryStore::default()).unwrap();
+
+    paste(
+        &mut pipeline,
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1&t=42s \
+         youtu.be/aaaaaaaaaaa?si=x https://m.youtube.com/shorts/bbbbbbbbb-_ \
+         youtube.com/watch?v=tooshort",
+    );
+
+    let jobs: Vec<_> = pipeline
+        .read_model()
+        .queue
+        .iter()
+        .map(|j| (j.video.clone(), j.source_url.clone()))
+        .collect();
+    let yt = |id: &str| {
+        (
+            VideoRef::VideoId(id.into()),
+            format!("https://www.youtube.com/watch?v={id}"),
+        )
+    };
+    assert_eq!(
+        jobs,
+        vec![yt("dQw4w9WgXcQ"), yt("aaaaaaaaaaa"), yt("bbbbbbbbb-_")]
+    );
 }

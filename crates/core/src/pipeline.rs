@@ -217,6 +217,10 @@ impl ReadModel {
     /// The author of `job`'s video, if a Channel is set and it isn't the
     /// Owner's: shown as a warning at Review.
     pub fn other_author<'a>(&self, job: &'a Job) -> Option<&'a str> {
+        // The Channel is a TikTok handle; YouTube videos aren't checked.
+        if job.source_url.starts_with("https://www.youtube.com/") {
+            return None;
+        }
         self.settings.other_author(&job.info.as_ref()?.author)
     }
 

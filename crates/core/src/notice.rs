@@ -25,7 +25,9 @@ impl Notice {
     /// The plain-language message shown to the Owner.
     pub fn message(&self) -> String {
         match self {
-            Notice::NoTikTokLink => "No TikTok link found in the pasted text.".to_owned(),
+            Notice::NoTikTokLink => {
+                "No TikTok or YouTube link found in the pasted text.".to_owned()
+            }
             Notice::ShortDramaNotSupported { .. } => "Short Drama isn't supported yet".to_owned(),
             Notice::AlreadyInQueue { .. } => "This video is already in the Queue.".to_owned(),
             Notice::FacebookLoginCancelled => "Facebook login was cancelled.".to_owned(),

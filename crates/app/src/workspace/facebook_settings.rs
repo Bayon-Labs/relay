@@ -168,10 +168,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let steps = setup_steps()
-            .into_iter()
-            .enumerate()
-            .map(|(i, step)| div().text_xs().child(format!("{}. {step}", i + 1)));
+        let steps = setup_steps().into_iter().enumerate().map(|(i, step)| {
+            div().text_xs().child(ui::linked_text(
+                ("facebook-step", i),
+                format!("{}. {step}", i + 1),
+            ))
+        });
 
         let app_status: SharedString = match &facebook.app_id {
             Some(id) => format!("Saved in your Keychain: App ID {id} and its App Secret.").into(),

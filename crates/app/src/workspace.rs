@@ -94,6 +94,8 @@ pub struct Workspace {
     description: Option<(JobId, Entity<TextareaState>, Subscription)>,
     /// The date and time picker of the scheduled Job at Review.
     schedule: Option<SchedulePicker>,
+    /// The inline preview player of the shown Job, once it's fetched.
+    preview: Option<(JobId, Entity<crate::player::InlinePlayer>)>,
     /// Failures whose raw details the Owner opened with "Show details".
     shown_details: std::collections::HashSet<u64>,
 }
@@ -120,7 +122,8 @@ impl Workspace {
             .unwrap_or_default();
         let general_settings = GeneralSettings::new(&settings, window, cx);
         let history = HistoryView::new(window, cx);
-        let links = cx.new(|cx| InputState::new(window, cx).placeholder("Paste TikTok links…"));
+        let links =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Paste TikTok or YouTube links…"));
         let _links_entered = cx.subscribe_in(
             &links,
             window,
@@ -149,6 +152,7 @@ impl Workspace {
             selected: None,
             description: None,
             schedule: None,
+            preview: None,
         };
         // Redraw every minute so scheduled posts turn published on time.
         cx.spawn(async move |workspace, cx| {
@@ -390,24 +394,25 @@ impl Workspace {
 
     /// The Queue card: one dense row per Job, with its status tag.
     fn render_queue(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
-        let body = match model {
-            Some(model) if !model.queue.is_empty() => {
-                let shown = self.shown_job(model).map(|j| j.id);
-                let now = self.now();
-                v_flex()
-                    .id("queue")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .children(
-                        model.queue.iter().enumerate().map(|(index, job)| {
+        let body =
+            match model {
+                Some(model) if !model.queue.is_empty() => {
+                    let shown = self.shown_job(model).map(|j| j.id);
+                    let now = self.now();
+                    v_flex()
+                        .id("queue")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .children(model.queue.iter().enumerate().map(|(index, job)| {
                             render_job(job, index, shown == Some(job.id), now, cx)
-                        }),
-                    )
-                    .into_any_element()
-            }
-            Some(_) => placeholder("Press ⌘V, or paste into the link field, to add TikTok links."),
-            None => placeholder("Relay couldn't start. See the log below."),
-        };
+                        }))
+                        .into_any_element()
+                }
+                Some(_) => placeholder(
+                    "Press ⌘V, or paste into the link field, to add TikTok or YouTube links.",
+                ),
+                None => placeholder("Relay couldn't start. See the log below."),
+            };
         let count = model.map_or(0, |m| m.queue.len());
         let review = model.map_or(0, |m| {
             m.queue
@@ -432,9 +437,10 @@ impl Workspace {
     fn render_queue_view(&self, model: Option<&ReadModel>, cx: &mut Context<Self>) -> AnyElement {
         let banners = model.map(|m| m.banners()).unwrap_or_default();
         let editor = self.description.as_ref().map(|(_, state, _)| state);
+        let preview = self.preview.as_ref().map(|(_, player)| player.clone());
         let shown = model.and_then(|m| Some((m, self.shown_job(m)?)));
         let details = match shown {
-            Some((model, job)) => render_job_details(job, model, self.now(), editor, cx),
+            Some((model, job)) => render_job_details(job, model, self.now(), editor, preview, cx),
             None => placeholder("Select a Job."),
         };
         let details_title = shown.map_or_else(|| "Details".into(), |(_, job)| video_label(job));
@@ -682,10 +688,38 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Keeps a preview player for the shown Job once it has a file; a new
+    /// Job gets a new player (dropping the old one stops it).
+    fn sync_preview(&mut self, cx: &mut Context<Self>) {
+        let shown = self
+            .pipeline
+            .as_ref()
+            .ok()
+            .and_then(|p| self.shown_job(p.read_model()))
+            .and_then(|job| Some((job.id, job.info.clone()?)));
+        let Some((id, info)) = shown else {
+            self.preview = None;
+            return;
+        };
+        if matches!(&self.preview, Some((showing, _)) if *showing == id) {
+            return;
+        }
+        // The poster is shown at the video's own shape, letterboxed in black.
+        let ratio = match info.aspect_ratio() {
+            r if r > 0.0 => r.min(1.2) as f32,
+            _ => 9. / 16.,
+        };
+        let player = cx.new(|_| crate::player::InlinePlayer::new(info.file, info.poster, ratio));
+        self.preview = Some((id, player));
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_description_editor(window, cx);
         self.sync_schedule_picker(window, cx);
+        self.sync_preview(cx);
         let model = self.pipeline.as_ref().ok().map(|p| p.read_model());
         let top = self.render_top_bar(model, cx);
         let body = self.render_section(model, cx);
@@ -976,7 +1010,13 @@ fn failure_line(
                 .child(log_line(failure.title.clone()).text_color(Palette::bad())),
         )
         .child(
-            log_line(format!("{} {}.", failure.cause, failure.action)).text_color(Palette::muted()),
+            div()
+                .text_xs()
+                .text_color(Palette::muted())
+                .child(ui::linked_text(
+                    ("failure-text", key),
+                    format!("{} {}.", failure.cause, failure.action),
+                )),
         )
         .when(!failure.details.is_empty(), |this| {
             this.child(

@@ -3,6 +3,7 @@
 
 mod job_view;
 mod menus;
+mod player;
 mod theme;
 mod tools_view;
 mod ui;

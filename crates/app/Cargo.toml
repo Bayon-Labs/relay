@@ -25,3 +25,13 @@ gpui-component.workspace = true
 gpui-kit-assets.workspace = true
 dirs.workspace = true
 jiff = "1.1"
+
+# The inline video preview: AVPlayer frames drawn with GPUI's `surface`.
+# Same objc2 versions GPUI itself uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-video = "0.3"
+objc2-core-media = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media", "objc2-core-video"] }

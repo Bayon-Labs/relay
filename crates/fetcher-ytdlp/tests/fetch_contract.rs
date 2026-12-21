@@ -81,7 +81,10 @@ fn a_watermarked_format_is_refused() {
 fn the_format_selector_excludes_watermarked_downloads() {
     // TikTok's own "Download video" format carries a "watermarked" note in
     // yt-dlp; `!*=?` keeps formats whose note doesn't contain it, or has none.
-    assert_eq!(FORMAT, "b[format_note!*=?watermark]");
+    assert_eq!(
+        FORMAT,
+        "bv*[vcodec^=avc1][height<=1920]+ba[ext=m4a]/b[format_note!*=?watermark]"
+    );
 }
 
 #[test]
@@ -350,4 +353,21 @@ fn a_yt_dlp_that_wont_run_is_a_broken_tool_with_the_raw_error_kept() {
         "{}",
         error.details
     );
+}
+
+#[test]
+fn a_youtube_description_starts_with_the_title() {
+    // Trimmed from `yt-dlp -J -f <FORMAT>` on a YouTube video: a merged
+    // H.264 + AAC format, with the title and description as separate fields.
+    let json = r#"{"id": "aqz-KE-bpKQ", "extractor_key": "Youtube",
+        "title": "Big Buck Bunny", "description": "The 4K version.",
+        "uploader": "Blender", "duration": 634, "width": 1920, "height": 1080,
+        "filesize_approx": 312976782, "ext": "mp4",
+        "format_id": "299+258", "format_note": "1080p60+high"}"#;
+
+    let metadata = VideoMetadata::parse(json).unwrap();
+
+    assert_eq!(metadata.video_id, "aqz-KE-bpKQ");
+    assert_eq!(metadata.description, "Big Buck Bunny\n\nThe 4K version.");
+    assert_eq!(metadata.ext, "mp4");
 }

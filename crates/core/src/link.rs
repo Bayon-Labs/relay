@@ -1,4 +1,4 @@
-//! Finding TikTok links in pasted text.
+//! Finding TikTok and YouTube links in pasted text.
 
 use crate::VideoRef;
 use url::Url;
@@ -44,7 +44,7 @@ fn is_link_char(c: char) -> bool {
 }
 
 /// Domains a link without a scheme is recognised by.
-const BARE_DOMAINS: &[&str] = &["tiktok.com", "pinedrama.com"];
+const BARE_DOMAINS: &[&str] = &["tiktok.com", "pinedrama.com", "youtube.com", "youtu.be"];
 
 /// Pieces of `text` that may be links, each starting with `http(s)://`.
 fn candidates(text: &str) -> Vec<String> {
@@ -107,6 +107,12 @@ fn parse_link(token: &str) -> Option<FoundLink> {
     if is_host_or_subdomain(&host, SHORT_DRAMA_HOSTS) {
         return short_drama();
     }
+    if let Some(id) = youtube_id(&url, &host, &segments) {
+        return Some(FoundLink::Video {
+            url: format!("https://www.youtube.com/watch?v={id}"),
+            video: VideoRef::VideoId(id),
+        });
+    }
     if !is_host_or_subdomain(&host, &["tiktok.com"]) {
         return None;
     }
@@ -135,6 +141,31 @@ fn is_host_or_subdomain(host: &str, domains: &[&str]) -> bool {
     domains
         .iter()
         .any(|d| host == *d || host.strip_suffix(d).is_some_and(|rest| rest.ends_with('.')))
+}
+
+/// The video ID of a YouTube link: `youtube.com/watch?v=<id>`,
+/// `youtube.com/shorts/<id>` or `youtu.be/<id>`. IDs are 11 characters, so
+/// they can't collide with TikTok's numeric IDs.
+fn youtube_id(url: &Url, host: &str, segments: &[&str]) -> Option<String> {
+    let id = if is_host_or_subdomain(host, &["youtu.be"]) {
+        match segments {
+            [id] => (*id).to_owned(),
+            _ => return None,
+        }
+    } else if is_host_or_subdomain(host, &["youtube.com"]) {
+        match segments {
+            ["watch"] => url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned(),
+            ["shorts" | "live" | "embed", id] => (*id).to_owned(),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(id)
 }
 
 fn is_video_id(id: &str) -> bool {
