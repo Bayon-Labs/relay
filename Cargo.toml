@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+vidpipe-core = { path = "crates/core" }
+vidpipe-store-sqlite = { path = "crates/store-sqlite" }
+vidpipe-fetcher-ytdlp = { path = "crates/fetcher-ytdlp" }
+vidpipe-publisher-facebook = { path = "crates/publisher-facebook" }
+vidpipe-secrets-keychain = { path = "crates/secrets-keychain" }
+vidpipe-library-fs = { path = "crates/library-fs" }
+vidpipe-notifier-macos = { path = "crates/notifier-macos" }
+url = "2.5"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+# GPUI is pre-1.0 and GPUI Kit is brand-new: pin exact versions.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11", "wayland"] }
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+dirs = "6"

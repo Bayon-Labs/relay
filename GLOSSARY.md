@@ -1,6 +1,6 @@
-# vidpipe
+# Relay (vidpipe)
 
-vidpipe re-publishes videos from the owner's own TikTok channel to Facebook Pages the owner manages.
+vidpipe re-publishes videos from the owner's own TikTok channel, or from YouTube, to Facebook Pages the owner manages.
 
 ## Language
 
@@ -9,8 +9,16 @@ The single person who uses vidpipe, owns the **Channel**, and manages the target
 _Avoid_: User, customer, account
 
 **Channel**:
-The **Owner**'s own TikTok account, the only source of videos.
+The **Owner**'s own TikTok account, the main source of videos. YouTube videos can be pasted too; they aren't checked against the **Channel**.
 _Avoid_: Source account, profile
+
+**Source**:
+Where a video is fetched from: YouTube, or TikTok (on hold). Each Source is a link parser plus a fetcher.
+_Avoid_: Provider, platform, origin
+
+**Destination**:
+Where a video is published. Today only a Facebook **Page**.
+_Avoid_: Provider, target
 
 **Page**:
 A Facebook Page the **Owner** manages and can publish to.
@@ -25,11 +33,11 @@ A regular video post on a **Page**, used when a video doesn't meet the **Reel** 
 _Avoid_: Post, feed video
 
 **Description**:
-The text of a TikTok post, hashtags included, carried over as the text of the **Reel** or **Page Video**.
+The text of a TikTok post, hashtags included, or a YouTube video's title and description, carried over as the text of the **Reel** or **Page Video**.
 _Avoid_: Caption (reserved for on-screen subtitles), title
 
 **Job**:
-One TikTok video's trip from a pasted link to a published **Reel** or **Page Video**. Jobs wait in the **Queue**.
+One TikTok or YouTube video's trip from a pasted link to a published **Reel** or **Page Video**. Jobs wait in the **Queue**.
 _Avoid_: Task, item, upload
 
 **Queue**:

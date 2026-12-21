@@ -1,0 +1,37 @@
+[package]
+name = "vidpipe-app"
+description = "vidpipe's thin GPUI app: renders the core's read model and sends it commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vidpipe"
+path = "src/main.rs"
+
+[dependencies]
+vidpipe-core.workspace = true
+vidpipe-store-sqlite.workspace = true
+vidpipe-fetcher-ytdlp.workspace = true
+futures = "0.3"
+vidpipe-publisher-facebook.workspace = true
+vidpipe-secrets-keychain.workspace = true
+vidpipe-library-fs.workspace = true
+vidpipe-notifier-macos.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+dirs.workspace = true
+jiff = "1.1"
+
+# The inline video preview: AVPlayer frames drawn with GPUI's `surface`.
+# Same objc2 versions GPUI itself uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-video = "0.3"
+objc2-core-media = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media", "objc2-core-video"] }
