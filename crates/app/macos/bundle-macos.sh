@@ -10,7 +10,8 @@ cd "${0:A:h}/../../.."
 profile=${1:-debug}
 here=crates/app/macos
 app=target/$profile/Relay.app
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# RELAY_VERSION overrides the workspace version (CI passes the tag's).
+version=${RELAY_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -f "target/$profile/vidpipe" "$app/Contents/MacOS/vidpipe"
@@ -50,10 +51,14 @@ EOF
 # every build, so the Keychain treats each rebuild as a new app and asks for
 # the password again; a real certificate keeps "Always Allow" across builds.
 # RELAY_SIGN_IDENTITY picks one; otherwise the first "Apple Development" one.
+# Release builds also get the hardened runtime and a secure timestamp, which
+# notarization requires.
 identity=${RELAY_SIGN_IDENTITY:-$(security find-identity -v -p codesigning |
   sed -n 's/.*\([0-9A-F]\{40\}\) "Apple Development.*/\1/p' | head -1)}
 if [[ -n $identity ]]; then
-  codesign --force --sign "$identity" --identifier com.bayonlabs.relay "$app" 2>/dev/null
+  extra=()
+  [[ $profile == release ]] && extra=(--options runtime --timestamp)
+  codesign --force --sign "$identity" --identifier com.bayonlabs.relay "${extra[@]}" "$app"
 else
   echo "No signing identity: the Keychain will ask again after each rebuild." >&2
 fi

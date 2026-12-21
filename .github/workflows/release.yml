@@ -1,0 +1,92 @@
+# On a version tag (v1.2.3): build Relay, sign it with the Developer ID
+# certificate, package a DMG, notarize and staple it, and attach it to a
+# GitHub Release for the tag.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   MACOS_CERTIFICATE_P12       base64 of the "Developer ID Application" .p12
+#   MACOS_CERTIFICATE_PASSWORD  the .p12's export password
+#   NOTARY_KEY_P8               base64 of an App Store Connect API key (.p8)
+#   NOTARY_KEY_ID               that key's ID
+#   NOTARY_ISSUER_ID            the App Store Connect issuer ID
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Metal toolchain (GPUI compiles its shaders at build time)
+        run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Import the signing certificate into a throwaway keychain
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(uuidgen)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$P12_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+
+      - name: Build
+        run: cargo build --release -p vidpipe-app
+
+      - name: Bundle and sign Relay.app
+        env:
+          RELAY_SIGN_IDENTITY: Developer ID Application
+        run: |
+          export RELAY_VERSION="${GITHUB_REF_NAME#v}"
+          crates/app/macos/bundle-macos.sh release
+          codesign --verify --strict --deep target/release/Relay.app
+
+      - name: Package the DMG
+        env:
+          RELAY_SIGN_IDENTITY: Developer ID Application
+        run: |
+          stage="$RUNNER_TEMP/dmg"
+          mkdir -p "$stage"
+          cp -R target/release/Relay.app "$stage/"
+          ln -s /Applications "$stage/Applications"
+          dmg="Relay-${GITHUB_REF_NAME#v}.dmg"
+          hdiutil create -volname Relay -srcfolder "$stage" -ov -format UDZO "$dmg"
+          codesign --sign "$RELAY_SIGN_IDENTITY" --timestamp "$dmg"
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+
+      - name: Notarize and staple
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/notary.p8"
+          echo "$NOTARY_KEY_P8" | base64 --decode > "$key"
+          xcrun notarytool submit "$DMG" --key "$key" --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m
+          rm "$key"
+          xcrun stapler staple "$DMG"
+          spctl --assess --type open --context context:primary-signature -v "$DMG"
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$DMG" --title "Relay ${GITHUB_REF_NAME#v}" --generate-notes

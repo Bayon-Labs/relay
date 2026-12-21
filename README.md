@@ -32,6 +32,10 @@ target/debug/Relay.app/Contents/MacOS/vidpipe
 
 Data lives in `~/Library/Application Support/vidpipe`; downloads go to `~/Movies/vidpipe` by default.
 
+## Release
+
+Pushing a tag such as `v0.2.0` runs [release.yml](.github/workflows/release.yml): it builds Relay, signs it with the Developer ID certificate, packages `Relay-0.2.0.dmg`, notarizes and staples it, and attaches it to a GitHub Release. The secrets it needs are listed at the top of the workflow.
+
 ## Test
 
 ```bash
