@@ -1,0 +1,30 @@
+# Relay's everyday commands. `make help` lists them.
+
+FEATURES := --features gpui_platform/runtime_shaders
+CARGO    := cargo
+
+.PHONY: help run install test lint clean
+
+help: ## List the commands
+	@grep -E '^[a-z]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
+
+run: ## Build a debug Relay.app and run it
+	$(CARGO) build -p vidpipe-app $(FEATURES)
+	crates/app/macos/bundle-macos.sh debug
+	target/debug/Relay.app/Contents/MacOS/vidpipe
+
+install: ## Build a release Relay.app and install it in /Applications
+	$(CARGO) build --release -p vidpipe-app $(FEATURES)
+	crates/app/macos/bundle-macos.sh release
+	ditto target/release/Relay.app /Applications/Relay.app
+	@echo "Installed /Applications/Relay.app"
+
+test: ## Run every test
+	$(CARGO) test --workspace $(FEATURES)
+
+lint: ## Clippy and rustfmt check
+	$(CARGO) clippy --workspace --all-targets $(FEATURES) -- -D warnings
+	$(CARGO) fmt --all --check
+
+clean: ## Delete build output (it's large)
+	$(CARGO) clean

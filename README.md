@@ -20,23 +20,20 @@ Relay downloads and updates its own yt-dlp and ffmpeg ([ADR-0002](docs/adr/0002-
 
 ## Run
 
-Build, wrap the binary in `Relay.app` (name, icon, notifications, a stable signature for the Keychain), and start it:
-
 ```bash
-cargo build -p vidpipe-app --features gpui_platform/runtime_shaders
-crates/app/macos/bundle-macos.sh
-target/debug/Relay.app/Contents/MacOS/vidpipe
+make run       # debug build, wrapped in Relay.app, then started
+make install   # release build, installed as /Applications/Relay.app
+make test      # every test
+make lint      # clippy and rustfmt
 ```
+
+`make help` lists them all. Both `run` and `install` wrap the binary in `Relay.app` with [bundle-macos.sh](crates/app/macos/bundle-macos.sh), which gives it its name, icon and notifications, and a stable signature for the Keychain.
 
 `bundle-macos.sh` signs with your first "Apple Development" certificate, or `RELAY_SIGN_IDENTITY` if set. Unsigned builds work too, but macOS asks for your Keychain password after every rebuild.
 
 Data lives in `~/Library/Application Support/vidpipe`; downloads go to `~/Movies/vidpipe` by default.
 
 ## Test
-
-```bash
-cargo test --workspace --features gpui_platform/runtime_shaders
-```
 
 Real downloads from TikTok and YouTube are ignored by default:
 
