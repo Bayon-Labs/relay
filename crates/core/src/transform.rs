@@ -73,6 +73,9 @@ impl TransformError {
 pub trait Transform: Send {
     /// The Transform's name as the Owner sees it, such as "Khmer dub".
     fn name(&self) -> &str;
+    /// Deletes anything it keeps for `video_id`, whose Job was removed.
+    /// Runs on a background task.
+    fn forget(&mut self, _video_id: &str) {}
     /// Does the work. Blocks until done; runs on a background task.
     fn run(
         &mut self,

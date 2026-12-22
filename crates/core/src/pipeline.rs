@@ -157,6 +157,9 @@ pub enum Event {
     TransformRequested(TransformRequest),
     /// A Job's Stage, status, info or progress changed.
     JobChanged(JobId),
+    /// A removed Job's video is gone for good, its Library files deleted.
+    /// The app should have each Transform [`crate::Transform::forget`] it.
+    VideoRemoved(String),
     /// A Job reached Review and waits for the Owner.
     ReadyForReview(JobId),
     /// A fetch found the connection down, so fetching waits. The app should
@@ -1620,9 +1623,25 @@ impl<S: Store> Pipeline<S> {
         if let Err(error) = self.store.remove_job(id) {
             events.push(self.alert(Failure::queue_order_not_saved(error)));
         }
-        self.model.queue.remove(index);
+        let job = self.model.queue.remove(index);
         self.started.remove(&id);
         events.push(Event::JobRemoved(id));
+        // Its video's files go too, unless another Job has the same video.
+        let video_id = match (&job.info, &job.video) {
+            (Some(info), _) => Some(info.video_id.clone()),
+            (None, VideoRef::VideoId(video_id)) => Some(video_id.clone()),
+            (None, VideoRef::ShortLink(_)) => None,
+        };
+        if let Some(video_id) = video_id {
+            let shared = self.model.queue.iter().any(|j| {
+                j.video == VideoRef::VideoId(video_id.clone())
+                    || j.info.as_ref().is_some_and(|i| i.video_id == video_id)
+            });
+            if !shared {
+                events.extend(self.on_library(|lib, _, model| lib.delete_video(&video_id, model)));
+                events.push(Event::VideoRemoved(video_id));
+            }
+        }
         events
     }
 
@@ -1641,9 +1660,25 @@ impl<S: Store> Pipeline<S> {
             events.push(self.alert(Failure::queue_order_not_saved(error)));
             return events;
         }
-        self.model.queue.remove(index);
+        let job = self.model.queue.remove(index);
         self.started.remove(&id);
         events.push(Event::JobRemoved(id));
+        // Its video's files go too, unless another Job has the same video.
+        let video_id = match (&job.info, &job.video) {
+            (Some(info), _) => Some(info.video_id.clone()),
+            (None, VideoRef::VideoId(video_id)) => Some(video_id.clone()),
+            (None, VideoRef::ShortLink(_)) => None,
+        };
+        if let Some(video_id) = video_id {
+            let shared = self.model.queue.iter().any(|j| {
+                j.video == VideoRef::VideoId(video_id.clone())
+                    || j.info.as_ref().is_some_and(|i| i.video_id == video_id)
+            });
+            if !shared {
+                events.extend(self.on_library(|lib, _, model| lib.delete_video(&video_id, model)));
+                events.push(Event::VideoRemoved(video_id));
+            }
+        }
         events
     }
 

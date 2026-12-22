@@ -401,3 +401,37 @@ fn cleanup_also_frees_the_files_of_published_jobs_removed_from_the_queue() {
         "still in the Queue, unpublished"
     );
 }
+
+#[test]
+fn removing_a_job_deletes_its_videos_files_but_not_others() {
+    let (mut pipeline, files, _) = open(&[job(1, "111", None), job(2, "222", None)], 100 * MB, GB);
+    files.add(&file("111.en.srt"), 1);
+    files.add(&file("111.km.mp4"), 100 * MB);
+
+    let events = pipeline.execute(Command::RemoveJob(JobId(1)));
+
+    assert!(events.contains(&Event::VideoRemoved("111".into())));
+    let mut deleted = files.deleted();
+    deleted.sort();
+    assert_eq!(
+        deleted,
+        [
+            file("111.en.srt"),
+            file("111.jpg"),
+            file("111.km.mp4"),
+            file("111.mp4")
+        ]
+    );
+    assert!(files.exists(&file("222.mp4")));
+    assert_eq!(pipeline.read_model().library.usage, Some(101 * MB));
+}
+
+#[test]
+fn removing_a_job_keeps_files_another_job_of_the_same_video_uses() {
+    let (mut pipeline, files, _) = open(&[job(1, "111", None), job(2, "111", None)], 100 * MB, GB);
+
+    let events = pipeline.execute(Command::RemoveJob(JobId(1)));
+
+    assert!(files.deleted().is_empty());
+    assert!(!events.iter().any(|e| matches!(e, Event::VideoRemoved(_))));
+}

@@ -303,6 +303,46 @@ impl Library {
     }
 }
 
+impl Library {
+    /// A removed Job's video is gone for good: deletes every Library file
+    /// named after it (the video, poster, captions, a dubbed copy).
+    pub(crate) fn delete_video(&mut self, video_id: &str, model: &mut ReadModel) -> Vec<Event> {
+        let prefix = format!("{video_id}.");
+        let listed = self.files.files(&model.library.folder).unwrap_or_default();
+        let mut errors = Vec::new();
+        for path in listed {
+            let named = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix));
+            if named
+                && deletable(&path, model)
+                && let Err(error) = self.files.delete(&path)
+            {
+                errors.push(format!("{}: {}", path.display(), error.details));
+            }
+        }
+        let mut events = Vec::new();
+        if !errors.is_empty() {
+            events.push(alert(model, video_not_deleted(errors.join("\n"))));
+        }
+        events.extend(self.check(model));
+        events
+    }
+}
+
+fn video_not_deleted(details: String) -> Failure {
+    Failure {
+        title: "Couldn't delete the removed Job's video".into(),
+        cause: "Some of its files couldn't be deleted. They may be open in another app, \
+                or the disk may be read-only."
+            .into(),
+        action: "Close other apps using them, then delete them from the Library folder".into(),
+        kind: FailureKind::Other,
+        details,
+    }
+}
+
 /// The video file and poster of `job`.
 fn job_files(job: &Job) -> Vec<PathBuf> {
     let Some(info) = &job.info else {

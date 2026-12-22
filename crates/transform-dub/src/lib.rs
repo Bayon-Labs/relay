@@ -411,6 +411,14 @@ impl Transform for Dub {
         DUB
     }
 
+    /// Its working folder: the audio split from the video, the takes.
+    fn forget(&mut self, video_id: &str) {
+        // A video ID is a plain name; never follow one out of the folder.
+        if !video_id.is_empty() && !video_id.contains(['/', '\\', '.']) {
+            let _ = std::fs::remove_dir_all(self.home.join("jobs").join(video_id));
+        }
+    }
+
     fn run(
         &mut self,
         input: &TransformInput,
@@ -985,6 +993,22 @@ mod tests {
         assert!(filter.contains("adelay=2000:all=1[l1];[l0][l1]amix=inputs=2"));
         assert!(filter.contains("[bg][v1]sidechaincompress"));
         assert!(filter.ends_with("[duck][v2]amix=inputs=2:normalize=0:duration=first[out]"));
+    }
+
+    #[test]
+    fn forgetting_a_video_deletes_only_its_working_folder() {
+        let home = tempfile::tempdir().unwrap();
+        for id in ["111", "222"] {
+            std::fs::create_dir_all(home.path().join("jobs").join(id).join("speech")).unwrap();
+        }
+        let mut dub = Dub::new(ClaudeCode::default(), home.path().into(), "ffmpeg".into());
+
+        dub.forget("111");
+        dub.forget("..");
+        dub.forget("");
+
+        assert!(!home.path().join("jobs/111").exists());
+        assert!(home.path().join("jobs/222").exists());
     }
 
     #[test]

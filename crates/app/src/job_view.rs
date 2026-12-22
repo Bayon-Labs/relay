@@ -147,6 +147,19 @@ impl JobWorker {
         .detach();
     }
 
+    /// Has every Transform forget a removed Job's video, on a background
+    /// task: one still running finishes first.
+    pub fn forget(&self, video_id: String, cx: &mut Context<Workspace>) {
+        let transforms = self.transforms.clone();
+        cx.background_spawn(async move {
+            for transform in transforms.iter() {
+                let mut transform = transform.lock().unwrap_or_else(|e| e.into_inner());
+                transform.forget(&video_id);
+            }
+        })
+        .detach();
+    }
+
     /// Runs the Transform `request` names on a background task.
     pub fn transform(&self, request: TransformRequest, cx: &mut Context<Workspace>) {
         let transforms = self.transforms.clone();
@@ -329,7 +342,16 @@ fn render_job_actions(job: &Job, cx: &Context<Workspace>) -> AnyElement {
         .when(job.status == JobStatus::Cancelled, |this| {
             this.child(button("retry-cancelled", "Retry", Command::RetryJob(id)))
         })
-        .child(button("remove-job", "Remove", Command::RemoveJob(id)).disabled(publishing))
+        .child(
+            Button::new("remove-job")
+                .xsmall()
+                .outline()
+                .label("Remove")
+                .disabled(publishing)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.confirm_remove(id, window, cx)
+                })),
+        )
         .into_any_element()
 }
 

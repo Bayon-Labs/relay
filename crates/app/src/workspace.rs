@@ -238,6 +238,7 @@ impl Workspace {
             Event::RetryLater { at } => retry_at(at, cx),
             Event::JobCancelled(id) => self.jobs.cancel(id),
             Event::JobRemoved(id) if self.selected == Some(id) => self.selected = None,
+            Event::VideoRemoved(video_id) => self.jobs.forget(video_id, cx),
             _ => {}
         }
     }
@@ -294,6 +295,27 @@ impl Workspace {
             self.section = Section::Queue;
             cx.notify();
         }
+    }
+
+    /// Asks before removing Job `id`: its video's files go with it.
+    pub fn confirm_remove(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let workspace = workspace.clone();
+            alert
+                .confirm()
+                .title("Remove this Job?")
+                .description(
+                    "Its video, poster, captions and dubbed copy are deleted from the Library, \
+                     along with the Dub's working files. This can't be undone.",
+                )
+                .ok_text("Remove and delete")
+                .ok_variant(gpui_component::button::ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = workspace.update(cx, |this, cx| this.send(Command::RemoveJob(id), cx));
+                    true
+                })
+        });
     }
 
     fn on_job_shortcut(&mut self, make: fn(JobId) -> Command, cx: &mut Context<Self>) {
@@ -805,8 +827,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CancelJob, _, cx| {
                 this.on_job_shortcut(Command::CancelJob, cx)
             }))
-            .on_action(cx.listener(|this, _: &RemoveJob, _, cx| {
-                this.on_job_shortcut(Command::RemoveJob, cx)
+            .on_action(cx.listener(|this, _: &RemoveJob, window, cx| {
+                if let Some(id) = this.shortcut_target() {
+                    this.confirm_remove(id, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ResetLayout, window, cx| {
                 let index = this.section_index();
