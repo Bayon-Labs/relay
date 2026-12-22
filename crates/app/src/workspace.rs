@@ -41,6 +41,7 @@ mod panels;
 mod rewrite;
 mod schedule_picker;
 mod stats_view;
+mod voice_models;
 
 use claude_settings::ClaudeSettings;
 use facebook_settings::FacebookSettings;
@@ -89,6 +90,7 @@ pub struct Workspace {
     facebook_settings: FacebookSettings,
     general_settings: GeneralSettings,
     claude_settings: ClaudeSettings,
+    voice_models: voice_models::VoiceModels,
     versions: rewrite::Versions,
     jobs: JobWorker,
     history: HistoryView,
@@ -163,6 +165,7 @@ impl Workspace {
             facebook_settings,
             general_settings,
             claude_settings,
+            voice_models: voice_models::VoiceModels::new(),
             versions: Default::default(),
             jobs,
             history,
@@ -185,6 +188,8 @@ impl Workspace {
             }
         })
         .detach();
+        // Jobs wait at the Dub until its voice models are installed.
+        this.send_dub_ready(cx);
         // Install missing tools and check for updates on every launch.
         this.send(Command::CheckTools, cx);
         this.refresh_claude_account(cx);
@@ -520,9 +525,15 @@ impl Workspace {
                 None,
                 library_settings::render_library_settings(&model.library, cx),
             ),
-            PanelKind::Tools => {
-                PanelParts::new("Tools", None, render_tools_settings(&model.tools, cx))
-            }
+            PanelKind::Tools => PanelParts::new(
+                "Tools",
+                None,
+                v_flex()
+                    .gap_4()
+                    .child(render_tools_settings(&model.tools, cx))
+                    .child(self.render_voice_models(cx))
+                    .into_any_element(),
+            ),
             PanelKind::Queue | PanelKind::Log | PanelKind::Progress => unreachable!(),
         }
     }

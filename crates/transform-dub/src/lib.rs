@@ -431,7 +431,7 @@ fn with_instructions(base: &str, instructions: &str) -> String {
 
 fn not_set_up(details: String) -> TransformError {
     TransformError::new(details)
-        .with_cause("The Dub isn't set up. Run `make voice-setup`, then try again.")
+        .with_cause("The Dub isn't set up. Install the voice models in Settings → Tools.")
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {

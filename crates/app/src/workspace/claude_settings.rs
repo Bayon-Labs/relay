@@ -79,7 +79,7 @@ impl ClaudeSettings {
 const TRANSFORMS: [(&str, &str); 3] = [
     (
         DUB,
-        "Replace the speech with Khmer speech, keeping the music (needs `make voice-setup`)",
+        "Replace the speech with Khmer speech, keeping the music (needs the voice models in Settings → Tools)",
     ),
     (
         TRANSLATE,

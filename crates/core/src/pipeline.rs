@@ -123,6 +123,10 @@ pub enum Command {
     /// The Owner saved Instructions for the Transform named `name`; blank
     /// clears them.
     SetTransformInstructions { name: String, instructions: String },
+    /// Whether the Transform named `name` can run, such as once its Local
+    /// Models are installed. Jobs that reach one that isn't ready wait there.
+    /// Every Transform is ready until told otherwise; not saved.
+    SetTransformReady { name: String, ready: bool },
 }
 
 /// What changed after a [`Command`].
@@ -332,6 +336,8 @@ pub struct Pipeline<S: Store> {
     /// The names of the Transforms each Job runs between Fetch and Review,
     /// in order. Empty in v1.
     transforms: Vec<String>,
+    /// The Transforms that can't run yet: see [`Command::SetTransformReady`].
+    transforms_not_ready: Vec<String>,
     library: Option<Library>,
     /// What scheduled times are checked against, and Stats events stamped by.
     clock: Box<dyn Clock>,
@@ -401,6 +407,7 @@ impl<S: Store> Pipeline<S> {
             next_id,
             facebook: None,
             transforms: Vec::new(),
+            transforms_not_ready: Vec::new(),
             library: None,
             clock: Box::new(SystemClock),
             started: std::collections::HashMap::new(),
@@ -666,6 +673,13 @@ impl<S: Store> Pipeline<S> {
                 }
                 self.save_settings(settings)
             }
+            Command::SetTransformReady { name, ready } => {
+                self.transforms_not_ready.retain(|n| *n != name);
+                if !ready {
+                    self.transforms_not_ready.push(name);
+                }
+                self.start_next()
+            }
             Command::SetTransformInstructions { name, instructions } => {
                 let mut settings = self.model.settings.clone();
                 match instructions.trim() {
@@ -718,6 +732,10 @@ impl<S: Store> Pipeline<S> {
                 && match job.stage {
                     Stage::Fetch => tools_ready && !offline,
                     Stage::Publish => !offline,
+                    Stage::Transform(i) => self
+                        .transforms
+                        .get(i)
+                        .is_none_or(|name| !self.transforms_not_ready.contains(name)),
                     _ => true,
                 }
         };

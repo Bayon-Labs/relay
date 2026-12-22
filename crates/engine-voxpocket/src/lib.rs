@@ -20,6 +20,7 @@
 //! The Owner can put their own `dara.wav` and `dara.txt` in the voices folder;
 //! Relay never overwrites a clip it didn't make.
 
+mod install;
 mod script;
 mod wav;
 mod worker;
@@ -31,6 +32,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use install::{InstallProgress, install, installed};
 pub use script::{Character, Line, Script, ScriptError, Warning};
 use worker::{Job, Worker};
 
@@ -52,7 +54,7 @@ pub struct EngineError {
 
 pub(crate) fn not_set_up(details: String) -> EngineError {
     EngineError {
-        cause: "VoxPocket isn't set up. Run `make voice-setup`, then try again.".into(),
+        cause: "VoxPocket isn't set up. Install the voice models in Settings → Tools, or run `make voice-setup`.".into(),
         details,
     }
 }

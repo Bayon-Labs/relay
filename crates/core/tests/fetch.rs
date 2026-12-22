@@ -337,6 +337,40 @@ fn transforms_run_in_order_between_fetch_and_review() {
 }
 
 #[test]
+fn a_job_waits_at_a_transform_until_it_is_ready() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store).with_transforms(["Dub", "Translate"]);
+    pipeline.execute(Command::SetTransformReady {
+        name: "Dub".into(),
+        ready: false,
+    });
+    let mut fetcher = FakeFetcher::default();
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "hello"));
+    let mut transforms = [FakeTransform::new("Dub"), FakeTransform::new("Translate")];
+    paste(&mut pipeline, FIRST);
+
+    let ready = tools_ready(&mut pipeline);
+    let events = drive(&mut pipeline, &mut fetcher, &mut transforms, ready);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::TransformRequested(_)))
+    );
+    let job = &pipeline.read_model().queue[0];
+    assert_eq!(
+        (job.stage, job.status),
+        (Stage::Transform(0), JobStatus::Waiting)
+    );
+
+    let ready = pipeline.execute(Command::SetTransformReady {
+        name: "Dub".into(),
+        ready: true,
+    });
+    drive(&mut pipeline, &mut fetcher, &mut transforms, ready);
+    assert_eq!(pipeline.read_model().queue[0].stage, Stage::Review);
+}
+
+#[test]
 fn with_no_transforms_a_job_goes_straight_from_fetch_to_review() {
     let store = InMemoryStore::default();
     let mut pipeline = open(&store);

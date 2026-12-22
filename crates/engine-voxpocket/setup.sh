@@ -67,4 +67,6 @@ if [ ! -f "$home/separator.onnx" ]; then
     mv "$home/separator.onnx.part" "$home/separator.onnx"
 fi
 
+# Read by Relay: what's installed is complete. Bump with any change above.
+echo 2 > "$home/ready"
 echo "VoxPocket is ready in $home"
