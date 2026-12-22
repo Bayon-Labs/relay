@@ -3,10 +3,10 @@
 FEATURES := --features gpui_platform/runtime_shaders
 CARGO    := cargo
 
-.PHONY: help run install test lint clean
+.PHONY: help run install test lint clean voice-setup voice
 
 help: ## List the commands
-	@grep -E '^[a-z]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-12s %s\n", $$1, $$2}'
 
 run: ## Build a debug Relay.app and run it
 	$(CARGO) build -p vidpipe-app $(FEATURES)
@@ -25,6 +25,14 @@ test: ## Run every test
 lint: ## Clippy and rustfmt check
 	$(CARGO) clippy --workspace --all-targets $(FEATURES) -- -D warnings
 	$(CARGO) fmt --all --check
+
+voice-setup: ## Install VoxPocket, the Khmer voice model (about 5 GB)
+	crates/engine-voxpocket/setup.sh
+
+SCRIPT ?= crates/engine-voxpocket/examples/scene.txt
+
+voice: ## Speak a Khmer script: make voice SCRIPT=scene.txt [ARGS="--redo 3"]
+	$(CARGO) run --quiet -p vidpipe-engine-voxpocket -- "$(SCRIPT)" $(ARGS)
 
 clean: ## Delete build output (it's large)
 	$(CARGO) clean

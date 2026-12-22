@@ -192,11 +192,7 @@ impl VoxPocket {
         worker: &mut LazyWorker,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Voice, EngineError> {
-        let path = |ending: &str| {
-            folders
-                .voices
-                .join(format!("{}.{ending}", character.name))
-        };
+        let path = |ending: &str| folders.voices.join(format!("{}.{ending}", character.name));
         let (clip, transcript, made) = (path("wav"), path("txt"), path("json"));
 
         let existing = match std::fs::read(&clip) {
@@ -215,13 +211,16 @@ impl VoxPocket {
         if !current {
             let worker = worker.get(progress)?;
             progress(Progress::MakingVoice(character.name.clone()));
+            // The clip goes in last: a clip without the other two files would
+            // pass for the Owner's own if this were interrupted.
+            let unfinished = path("new.wav");
             worker.speak(&Job {
                 text: &styled(Some(&character.voice), CLIP_TEXT),
                 clip: None,
                 transcript: None,
-                audio: &clip,
+                audio: &unfinished,
             })?;
-            let audio = std::fs::read(&clip).map_err(|e| disk(&clip, e))?;
+            let audio = std::fs::read(&unfinished).map_err(|e| disk(&unfinished, e))?;
             std::fs::write(&transcript, format!("{CLIP_TEXT}\n"))
                 .map_err(|e| disk(&transcript, e))?;
             write_json(
@@ -231,6 +230,7 @@ impl VoxPocket {
                     clip: hash(&[&audio]),
                 },
             )?;
+            std::fs::rename(&unfinished, &clip).map_err(|e| disk(&clip, e))?;
         }
 
         let audio = std::fs::read(&clip).map_err(|e| disk(&clip, e))?;

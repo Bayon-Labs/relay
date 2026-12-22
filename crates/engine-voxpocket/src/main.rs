@@ -41,7 +41,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let (mut script, mut out, mut voices, mut redo) = (None, None, None, Vec::new());
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} needs a value.\n\n{USAGE}"));
+        let mut value = || {
+            args.next()
+                .ok_or(format!("{arg} needs a value.\n\n{USAGE}"))
+        };
         match arg.as_str() {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--voices" => voices = Some(PathBuf::from(value()?)),
