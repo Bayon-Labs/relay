@@ -8,8 +8,9 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Div, ElementId, HighlightStyle, Hsla,
     InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _, PathBuilder, Pixels,
-    SharedString, Stateful, Styled as _, StyledText, UnderlineStyle, canvas, div, pattern_slash,
-    point, prelude::FluentBuilder as _, pulsating_between, px, relative,
+    SharedString, Stateful, Styled as _, StyledText, UnderlineStyle, canvas, div, ease_out_quint,
+    linear_color_stop, linear_gradient, pattern_slash, point, prelude::FluentBuilder as _, px,
+    relative,
 };
 use gpui_component::{h_flex, v_flex};
 
@@ -162,24 +163,74 @@ pub fn meter(fill: f32, color: Hsla) -> Div {
         .child(div().h_full().flex_1().bg(hatched(Palette::dim())))
 }
 
-/// A [`meter`] for work still going: the filled part breathes, so it never
-/// looks stuck between progress reports.
-pub fn live_meter(id: impl Into<ElementId>, fill: f32, color: Hsla) -> Div {
-    let pulse = Animation::new(Duration::from_millis(1600))
+/// A [`meter`] for work still going. The white part slides to each new
+/// value instead of jumping, and a light grows from its edge to the far end
+/// and fades, over and over, so it never looks stuck.
+pub fn live_meter(id: &'static str, fill: f32, color: Hsla) -> Div {
+    let (from, to) = slide(id, fill.clamp(0., 1.));
+    let slide = Animation::new(SLIDE).with_easing(ease_out_quint());
+    let grow = Animation::new(Duration::from_millis(1600))
         .repeat()
-        .with_easing(pulsating_between(0.45, 1.0));
+        .with_easing(ease_out_quint());
+    let glow = Hsla {
+        a: 0.3,
+        ..Palette::white()
+    };
+    let stretch = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(glow, 0.),
+            linear_color_stop(Hsla { a: 0.05, ..glow }, 1.),
+        ))
+        .with_animation(id, grow, |this, delta| {
+            this.w(relative(delta)).opacity(1. - delta * delta)
+        });
     h_flex()
         .h(px(10.))
         .w_full()
-        .gap(px(2.))
+        .child(div().h_full().bg(color).with_animation(
+            ElementId::NamedInteger(format!("{id}-fill").into(), u64::from(to.to_bits())),
+            slide,
+            move |this, delta| this.w(relative(from + (to - from) * delta)),
+        ))
         .child(
             div()
+                .relative()
                 .h_full()
-                .w(relative(fill.clamp(0., 1.)))
-                .bg(color)
-                .with_animation(id, pulse, |this, delta| this.opacity(delta)),
+                .flex_1()
+                .bg(hatched(Palette::dim()))
+                .child(stretch),
         )
-        .child(div().h_full().flex_1().bg(hatched(Palette::dim())))
+}
+
+const SLIDE: Duration = Duration::from_millis(500);
+
+thread_local! {
+    /// Each live meter's last slide: from, to, and when it started.
+    static SLIDES: std::cell::RefCell<std::collections::HashMap<&'static str, (f32, f32, std::time::Instant)>> =
+        Default::default();
+}
+
+/// Where meter `id` slides from and to, now that it should show `fill`:
+/// from wherever it is drawn at the moment, so a new value mid-slide
+/// carries on smoothly.
+fn slide(id: &'static str, fill: f32) -> (f32, f32) {
+    SLIDES.with_borrow_mut(|slides| {
+        let now = std::time::Instant::now();
+        let (from, to, started) = *slides.entry(id).or_insert((fill, fill, now));
+        if to == fill {
+            return (from, to);
+        }
+        let t = (now - started).as_secs_f32() / SLIDE.as_secs_f32();
+        let eased = ease_out_quint()(t.min(1.));
+        let shown = from + (to - from) * eased;
+        slides.insert(id, (shown, fill, now));
+        (shown, fill)
+    })
 }
 
 /// One bar group of a two-series bar chart.
