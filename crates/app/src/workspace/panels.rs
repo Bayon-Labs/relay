@@ -1,7 +1,8 @@
 //! Dockable panels (#32). Each page is a [`DockArea`] of panels the Owner can
-//! drag to split or stack as tabs, resize at every gap, and zoom. Panels
-//! can't be closed. Each page's layout is saved to a JSON file in the
-//! support folder and comes back on launch; View > Reset Layout puts the
+//! drag to split or stack as tabs, resize at every gap, zoom, and hide (the
+//! eye button in its title bar; the top bar's Panels menu shows it again).
+//! Each page's layout, hidden panels included, is saved to a JSON file in
+//! the support folder and comes back on launch; View > Reset Layout puts the
 //! current page back to its default.
 //!
 //! A panel is a thin view: it asks the [`Workspace`] for its title, its
@@ -18,13 +19,14 @@ use gpui::{
 };
 use gpui::{AnyView, Axis, Div, Pixels, Stateful};
 use gpui_base::ResizeHandleContext;
+use gpui_component::button::Button;
 use gpui_component::dock::{
     BasePanel, BasePanelView, DockArea, DockAreaRenderer, DockAreaState, DockContext, DockEvent,
     DockLayout, DockPlacement, DockSkin, DropIndicator, NodeId, Panel, PanelControl, PanelEvent,
     PanelState, TabGroupContext, TabGroupRenderer, panel_handle, register_panel,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::v_flex;
+use gpui_component::{IconName, Placement, v_flex};
 
 use super::{Section, Workspace};
 use crate::theme::{CARD_RADIUS, GAP, Palette};
@@ -182,9 +184,21 @@ impl BasePanel for DockPanel {
 }
 
 impl Panel for DockPanel {
-    /// Zoom is the only control, so it's a button rather than a menu.
+    /// Hide and zoom are the only controls, so they're buttons, not a menu.
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
         Some(PanelControl::Toolbar)
+    }
+
+    fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
+        let (kind, workspace) = (self.kind, self.workspace.clone());
+        Some(vec![
+            Button::new("hide-panel")
+                .icon(IconName::EyeOff)
+                .tooltip("Hide (show it again from Panels in the top bar)")
+                .on_click(move |_, window, cx| {
+                    let _ = workspace.update(cx, |ws, cx| ws.toggle_panel(kind, window, cx));
+                }),
+        ])
     }
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -282,6 +296,68 @@ pub fn reset_layout(
     dock.area
         .update(cx, |area, cx| area.set_center(layout, window, cx));
     let _ = std::fs::remove_file(layout_path(section));
+}
+
+/// The panels `section` is made of, in the order the Panels menu lists them.
+pub fn page_panels(section: Section) -> &'static [PanelKind] {
+    use PanelKind::*;
+    match section {
+        Section::Queue => &[Queue, Log, Progress, Details, PostOptions],
+        Section::History => &[History],
+        Section::Stats => &[
+            Overview,
+            Published,
+            LibraryUsage,
+            Activity,
+            Failures,
+            Counts,
+        ],
+        Section::Settings => &[General, LibrarySettings, Tools, Facebook, Claude],
+    }
+}
+
+/// The panels the page shows; the rest of its panels are hidden.
+pub fn shown_panels(dock: &PageDock, cx: &App) -> Vec<(PanelKind, Entity<DockPanel>)> {
+    let area = dock.area.read(cx);
+    area.layout(DockPlacement::Center)
+        .into_iter()
+        .flat_map(|tree| tree.panels())
+        .filter_map(|id| area.panel(id)?.view().downcast::<DockPanel>().ok())
+        .map(|panel| (panel.read(cx).kind, panel))
+        .collect()
+}
+
+/// Hides `kind` if the page shows it, or shows it again in a card of its
+/// own beside the page's first. The page's last panel stays, so the page is
+/// never empty. The dock saves the change like any other layout change.
+pub fn toggle_panel(
+    dock: &PageDock,
+    kind: PanelKind,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let shown = shown_panels(dock, cx);
+    if let Some((_, panel)) = shown.iter().find(|(k, _)| *k == kind) {
+        if shown.len() > 1 {
+            let panel = panel.clone();
+            dock.area
+                .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+        }
+        return;
+    }
+    let panel = panel_handle(new_panel(kind, cx.weak_entity(), cx));
+    let id = panel.panel_id(cx);
+    dock.area.update(cx, |area, cx| {
+        area.set_zoomed_out(window, cx);
+        // Added as a tab of the first card, then split out beside it.
+        area.add_panel_view(panel, DockPlacement::Center, None, window, cx);
+        let node = area
+            .layout(DockPlacement::Center)
+            .and_then(|tree| tree.find_panel_node(id));
+        if let Some(node) = node {
+            area.split_at(node, id, Placement::Right, window, cx);
+        }
+    });
 }
 
 fn page_id(section: Section) -> &'static str {

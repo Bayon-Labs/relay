@@ -13,6 +13,7 @@ use gpui_component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use std::time::Duration;
 
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use vidpipe_core::{
     Banner, BannerAction, Command, Event, Failure, Job, JobId, JobStatus, Pipeline, ReadModel,
 };
@@ -356,10 +357,54 @@ impl Workspace {
                     .child(link_field)
                     .child(h_flex().gap_1().children(tabs))
                     .child(div().flex_1())
+                    .child(self.render_panels_button(cx))
                     .child(self.render_claude_button(cx))
                     .child(self.render_account_chip(model, cx)),
             )
             .into_any_element()
+    }
+
+    /// Panels: the page's panels, checked when shown; choosing one hides or
+    /// shows it. The page's last shown panel can't be hidden.
+    fn render_panels_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let shown: Vec<_> = panels::shown_panels(&self.docks[self.section_index()], cx)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        let choices: Vec<_> = panels::page_panels(self.section)
+            .iter()
+            .map(|kind| (*kind, shown.contains(kind)))
+            .collect();
+        let last = shown.len() <= 1;
+        let workspace = cx.entity().downgrade();
+        Button::new("panels")
+            .small()
+            .ghost()
+            .label("Panels")
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (kind, shown) in choices.clone() {
+                    let workspace = workspace.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(kind.title())
+                            .checked(shown)
+                            .disabled(shown && last)
+                            .on_click(move |_, window, cx| {
+                                let _ = workspace
+                                    .update(cx, |this, cx| this.toggle_panel(kind, window, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// Hides `kind` on the current page, or shows it again.
+    fn toggle_panel(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.section_index();
+        panels::toggle_panel(&self.docks[index], kind, window, cx);
+        cx.notify();
     }
 
     /// The connected Facebook account and Default Page, or Connect Facebook.
