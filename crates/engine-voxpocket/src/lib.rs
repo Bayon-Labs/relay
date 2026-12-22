@@ -1,8 +1,8 @@
 //! VoxPocket as a Local Model Engine: speaks a Khmer [`Script`], one WAV per
 //! line, with a separate voice for each character.
 //!
-//! The model runs in a background Python process (`worker.py`) that only knows
-//! how to speak one text into one file. What to speak, and what's already
+//! The model runs in a background process (`voxpocket-worker`, built from
+//! `native/worker.cpp`) that only knows how to speak one text into one file. What to speak, and what's already
 //! spoken, is decided here.
 //!
 //! ```text
@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use install::{InstallProgress, install, installed};
+pub use install::{INSTALL_BYTES, InstallProgress, MODELS, Model, install, installed};
 pub use script::{Character, Line, Script, ScriptError, Warning};
 use worker::{Job, Worker};
 
@@ -93,7 +93,7 @@ pub struct Folders {
     pub voices: PathBuf,
 }
 
-/// Where `setup.sh` puts VoxPocket: `~/Library/Application Support/vidpipe/voxpocket`
+/// Where the voice models are installed: `~/Library/Application Support/vidpipe/voxpocket`
 /// on macOS, or `VIDPIPE_VOXPOCKET`.
 pub fn home() -> PathBuf {
     std::env::var_os("VIDPIPE_VOXPOCKET").map_or_else(
@@ -106,23 +106,37 @@ pub fn home() -> PathBuf {
     )
 }
 
+/// A native tool from `native/build.sh`: beside the running binary in
+/// Relay.app, or in `target/native/bin` when run with cargo.
+pub fn native(name: &str) -> PathBuf {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(name)));
+    match beside {
+        Some(path) if path.is_file() => path,
+        _ => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/native/bin")
+            .join(name),
+    }
+}
+
 /// Runs VoxPocket.
 #[derive(Debug, Clone)]
 pub struct VoxPocket {
-    pub(crate) python: PathBuf,
+    pub(crate) worker: PathBuf,
     pub(crate) model: PathBuf,
     pub(crate) timeout: Duration,
 }
 
 impl VoxPocket {
-    /// VoxPocket as `setup.sh` installs it in `folder`.
+    /// VoxPocket as [`install`] puts it in `folder`.
     pub fn in_folder(folder: &Path) -> Self {
-        Self::new(folder.join("venv/bin/python"), folder.join("model"))
+        Self::new(native("voxpocket-worker"), folder.join("voxpocket.gguf"))
     }
 
-    pub fn new(python: impl Into<PathBuf>, model: impl Into<PathBuf>) -> Self {
+    pub fn new(worker: impl Into<PathBuf>, model: impl Into<PathBuf>) -> Self {
         Self {
-            python: python.into(),
+            worker: worker.into(),
             model: model.into(),
             timeout: TIMEOUT,
         }

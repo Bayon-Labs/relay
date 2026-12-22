@@ -151,6 +151,10 @@ mod with_a_fake_yt_dlp {
         std::fs::write(&info_path, info).unwrap();
         let script = format!(
             r#"#!/bin/sh
+case " $* " in
+  # The captions, fetched after the video.
+  *" --skip-download "*) printf '%s\n' "$@" > "{dir}/captions-args.txt"; exit 0 ;;
+esac
 printf '%s\n' "$@" > "{dir}/args.txt"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -220,6 +224,11 @@ printf 'not really a video' > "$file"
             args.last(),
             Some(&"https://www.tiktok.com/@scout2015/video/6718335390845095173")
         );
+        // Then its captions, beside it, for the Dub.
+        let captions = std::fs::read_to_string(dir.path().join("captions-args.txt")).unwrap();
+        assert!(captions.contains("--write-auto-subs\n"));
+        assert!(captions.contains(&format!("{}\n", library.join("%(id)s.%(ext)s").display())));
+        assert!(captions.ends_with("6718335390845095173\n"));
     }
 
     #[test]

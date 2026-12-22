@@ -2,17 +2,22 @@
 //! own music and effects.
 //!
 //! ```text
-//! hear       separate the speech from the music, and write down each line
-//!            with its timing (Whisper and a separator, Local Models)
+//! hear       split the speech from the music (sherpa-onnx), and write down
+//!            each line with its timing (whisper.cpp)
+//! cast       who says each line, from the dialogue and the video's own
+//!            captions, which also fix misheard words (Claude Code)
 //! translate  each line into Khmer that fits its moment (Claude Code)
-//! speak      each line with VoxPocket, a man's or a woman's voice by pitch
+//! speak      each line in its actor's own voice, cloned from what they said
+//!            (VoxPocket); a take that's silent, rushed or rambling is redone
 //! fit        a line that still runs long is reworded shorter, never sped up,
 //!            up to twice; then it spills into the silence after it
-//! mix        the Khmer lines over the music, into a copy of the video
+//! mix        every line at one loudness over the music, which dips under it
 //! ```
 //!
 //! Its work is kept in VoxPocket's folder under `jobs/<video id>/`, so a Dub
 //! stopped part-way picks up where it was, and only new lines are spoken.
+
+mod hear;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +27,8 @@ use vidpipe_core::{Transform, TransformError, TransformInput, TransformOutput, T
 use vidpipe_engine_claude::ClaudeCode;
 use vidpipe_engine_voxpocket::{Folders, Progress, Script, SpokenLine, VoxPocket};
 
+use hear::{Heard, HeardLine};
+
 pub const DUB: &str = "Dub";
 
 /// Khmer is spoken at about this many syllables a second.
@@ -29,20 +36,24 @@ const SYLLABLES_PER_SECOND: f64 = 5.0;
 /// A line may run this much over its moment before it's reworded.
 const TOLERANCE: f64 = 1.1;
 const REWORDS: usize = 2;
-/// At or above this pitch, in Hz, a line gets the woman's voice.
-const WOMAN_PITCH: f64 = 165.0;
+/// How many more times a bad take is spoken before it's kept as it is.
+const RETAKES: usize = 2;
 /// The gap kept between two lines that would overlap.
 const GAP: f64 = 0.05;
+/// One character's lines closer than this are said as one.
+const MERGE_GAP: f64 = 0.5;
+/// About how much of an actor's own speech their voice is cloned from.
+const CLIP_SECONDS: f64 = 6.0;
 
-const VOICES: [(&str, &str); 2] = [
-    ("man", "A young man, warm and clear voice"),
-    ("woman", "A young woman, warm and clear voice"),
-];
+const CAST_PROMPT: &str = r#"You cast a Khmer dub. You get a video's spoken lines in order, each with its speaker's pitch in Hz (men are usually under 165, women over; 0 means unclear). Work out who says each line from the dialogue: who answers whom, how people address each other, and the pitch. A name or title said in a line ("Ellie, ...", "..., Mom") is who is being spoken to, so it is never the speaker. Ages or relations a speaker states are their own ("I'm 52" means the speaker is 52). Name characters by what the scene calls them. Use as few characters as the scene needs.
+You may also get "captions": the video's own captions, where ">>" starts a new speaker. Their timing is rough but their words and speaker changes are reliable: use them to tell speakers apart, and to correct any line the speech recognition misheard.
+Reply with only JSON: {"characters": [{"name": "Mom", "gender": "woman", "age": "middle"}], "lines": ["Mom", ...], "texts": ["I want her home by 10.", ...]}: one character name and one corrected line per input line, in order (unchanged if it was right). gender is "man" or "woman"; age is "young", "middle" or "old"."#;
 
 const TRANSLATE_PROMPT: &str = "You translate the spoken lines of a short video into natural, \
     casual spoken Khmer for a Khmer dub. Each line has \"seconds\", the time it may take, and \
     \"syllables\", the most Khmer syllables that fit in it. Stay within the syllables: keep the \
-    meaning and tone, drop filler. Write numbers as Khmer words. Reply with only a JSON array of \
+    meaning and tone, drop filler. Write numbers as Khmer words. Use the words and order a Khmer \
+    speaker would say out loud, such as ថ្ងៃ before a day. Reply with only a JSON array of \
     strings, one Khmer line per input line, in order.";
 
 const REWORD_PROMPT: &str = "You shorten lines of a Khmer dub that take too long to say. Each \
@@ -54,7 +65,7 @@ const REWORD_PROMPT: &str = "You shorten lines of a Khmer dub that take too long
 pub struct Dub {
     claude: ClaudeCode,
     voice: VoxPocket,
-    /// VoxPocket's folder, where `setup.sh` also puts the dub's hearing.
+    /// VoxPocket's folder, which also holds Whisper and the separator.
     home: PathBuf,
     ffmpeg: PathBuf,
 }
@@ -69,71 +80,61 @@ impl Dub {
         }
     }
 
-    fn hear(&self, job: &Path, video: &Path) -> Result<Heard, TransformError> {
-        let heard = job.join("heard.json");
-        if let Some(found) = read_json(&heard) {
-            return Ok(found);
+    /// Who says each line, kept from the last run: a new cast would speak
+    /// every line again.
+    fn cast(&self, job: &Path, heard: &Heard, captions: &str) -> Result<Cast, TransformError> {
+        let path = job.join("cast.json");
+        if let Some(kept) = read_json::<Cast>(&path)
+            && kept.lines.len() == heard.lines.len()
+        {
+            return Ok(kept);
         }
-        self.ffmpeg(
-            Command::new(&self.ffmpeg)
-                .args(["-loglevel", "error", "-y", "-i"])
-                .arg(video)
-                .args(["-vn", "-ac", "2", "-ar", "44100"])
-                .arg(job.join("audio.wav")),
-        )?;
-        let output = Command::new(self.home.join("venv/bin/python"))
-            .args(["-I", "-c", include_str!("hear.py")])
-            .arg(job)
-            .arg(&self.home)
-            .env("HF_HUB_OFFLINE", "1")
-            .output()
-            .map_err(|e| not_set_up(e.to_string()))?;
-        if !output.status.success() {
-            #[derive(Deserialize)]
-            struct Failed {
-                kind: String,
-                details: String,
+        let lines: Vec<_> = heard
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| serde_json::json!({"line": i, "text": l.text, "pitch": l.pitch.round()}))
+            .collect();
+        let asked = serde_json::json!({"lines": lines, "captions": captions});
+        let reply = self.claude.ask(CAST_PROMPT, &asked.to_string())?;
+        let mut cast = json_object::<Cast>(&reply)
+            .filter(|c| c.lines.len() == heard.lines.len())
+            .ok_or_else(|| {
+                TransformError::new(reply).with_cause("Claude Code's cast couldn't be read.")
+            })?;
+        // A missing or blank correction keeps what was heard.
+        cast.texts.resize(heard.lines.len(), String::new());
+        for (text, line) in cast.texts.iter_mut().zip(&heard.lines) {
+            if text.trim().is_empty() {
+                text.clone_from(&line.text);
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(match serde_json::from_str::<Failed>(stdout.trim()) {
-                Ok(f) if f.kind == "setup" => not_set_up(f.details),
-                Ok(f) if f.kind == "memory" => TransformError::new(f.details)
-                    .with_cause("The Mac ran out of memory. Close other apps and try again."),
-                Ok(f) => TransformError::new(f.details)
-                    .with_cause("Relay couldn't hear the video's speech."),
-                Err(_) => TransformError::new(format!("{stdout}\n{stderr}"))
-                    .with_cause("Relay couldn't hear the video's speech."),
-            });
         }
-        read_json(&heard).ok_or_else(|| {
-            TransformError::new(format!("No {}", heard.display()))
-                .with_cause("Relay couldn't hear the video's speech.")
-        })
+        write_json(&path, &cast)?;
+        Ok(cast)
     }
 
-    /// The Khmer lines, kept from the last run if the Instructions are the same.
+    /// The Khmer lines, kept from the last run if the lines and the
+    /// Instructions are the same.
     fn translate(
         &self,
         job: &Path,
-        heard: &Heard,
+        texts: &[String],
         slots: &[f64],
         instructions: &str,
     ) -> Result<Vec<String>, TransformError> {
         let path = job.join("khmer.json");
         if let Some(kept) = read_json::<Translation>(&path)
             && kept.instructions == instructions
-            && kept.lines.len() == heard.lines.len()
+            && kept.texts == texts
         {
             return Ok(kept.lines);
         }
-        let asked: Vec<_> = heard
-            .lines
+        let asked: Vec<_> = texts
             .iter()
             .zip(slots)
-            .map(|(line, slot)| {
+            .map(|(text, slot)| {
                 serde_json::json!({
-                    "text": line.text,
+                    "text": text,
                     "seconds": (slot * 10.0).round() / 10.0,
                     "syllables": syllables(*slot),
                 })
@@ -141,17 +142,18 @@ impl Dub {
             .collect();
         let system = with_instructions(TRANSLATE_PROMPT, instructions);
         let lines = self.ask_lines(&system, &serde_json::to_string(&asked).unwrap_or_default())?;
-        if lines.len() != heard.lines.len() {
+        if lines.len() != texts.len() {
             return Err(TransformError::new(lines.join("\n")).with_cause(format!(
                 "Claude Code translated {} lines instead of {}.",
                 lines.len(),
-                heard.lines.len()
+                texts.len()
             )));
         }
         write_json(
             &path,
             &Translation {
                 instructions: instructions.to_owned(),
+                texts: texts.to_vec(),
                 lines: lines.clone(),
             },
         )?;
@@ -165,40 +167,95 @@ impl Dub {
         })
     }
 
+    /// Each character's voice, for VoxPocket to clone: their longest lines
+    /// in the original speech, and the words said in them.
+    fn actor_voices(
+        &self,
+        job: &Path,
+        heard: &[HeardLine],
+        texts: &[String],
+        names: &[String],
+    ) -> Result<(), TransformError> {
+        let voices = job.join("voices");
+        std::fs::create_dir_all(&voices).map_err(|e| disk(&voices, e))?;
+        let mut done: Vec<&String> = Vec::new();
+        for name in names {
+            if done.contains(&name) {
+                continue;
+            }
+            done.push(name);
+            let theirs: Vec<usize> = (0..names.len()).filter(|&i| names[i] == *name).collect();
+            let picked = clip_lines(heard, &theirs);
+            let mut filter = String::new();
+            for (n, &i) in picked.iter().enumerate() {
+                let (start, end) = ((heard[i].start - 0.03).max(0.0), heard[i].end + 0.05);
+                filter.push_str(&format!(
+                    "[0:a]atrim={start:.3}:{end:.3},asetpts=N/SR/TB[p{n}];"
+                ));
+            }
+            for n in 0..picked.len() {
+                filter.push_str(&format!("[p{n}]"));
+            }
+            filter.push_str(&format!(
+                "concat=n={}:v=0:a=1,aformat=channel_layouts=mono[out]",
+                picked.len()
+            ));
+            self.ffmpeg(
+                Command::new(&self.ffmpeg)
+                    .args(["-loglevel", "error", "-y", "-i"])
+                    .arg(job.join("voice.wav"))
+                    .args(["-filter_complex", &filter, "-map", "[out]"])
+                    .arg(voices.join(format!("{name}.wav"))),
+            )?;
+            let words: Vec<&str> = picked.iter().map(|&i| texts[i].as_str()).collect();
+            let transcript = voices.join(format!("{name}.txt"));
+            std::fs::write(&transcript, words.join(" ") + "\n")
+                .map_err(|e| disk(&transcript, e))?;
+        }
+        Ok(())
+    }
+
+    /// Speaks every line, then speaks again the takes that came out bad, up
+    /// to [`RETAKES`] times.
     fn speak(
         &self,
         job: &Path,
-        heard: &Heard,
-        khmer: &[String],
+        lines: &[DubLine],
         progress: &mut dyn FnMut(TransformProgress),
-        round: usize,
-    ) -> Result<Vec<SpokenLine>, TransformError> {
-        let script = Script::parse(&script(heard, khmer)).map_err(|e| {
+        (from, to): (usize, usize),
+    ) -> Result<Vec<Take>, TransformError> {
+        let script = Script::parse(&script(lines)).map_err(|e| {
             TransformError::new(e.to_string()).with_cause("A Khmer line can't be spoken.")
         })?;
         let folders = Folders {
             out: job.join("speech"),
-            // Shared by every Job, so the Page's voices stay the same.
-            voices: self.home.join("voices"),
+            voices: job.join("voices"),
         };
-        let total = khmer.len().max(1);
-        self.voice
-            .speak(&script, &folders, &[], &mut |step| {
-                if let Progress::Spoken { index, .. } = step {
-                    // Speaking is most of the work: 20% to 90%, less for rewords.
-                    let span = if round == 0 { 60 } else { 10 };
-                    let base = 20 + if round == 0 { 0 } else { 60 + 5 * round };
-                    progress(percent(base + span * (index + 1) / total));
-                }
-            })
-            .map_err(|e| TransformError::new(e.details).with_cause(e.cause))
+        let total = lines.len().max(1);
+        let mut redo = Vec::new();
+        for retake in 0.. {
+            let spoken = self
+                .voice
+                .speak(&script, &folders, &redo, &mut |step| {
+                    if let Progress::Spoken { index, .. } = step {
+                        progress(percent(from + (to - from) * (index + 1) / total));
+                    }
+                })
+                .map_err(|e| TransformError::new(e.details).with_cause(e.cause))?;
+            let takes: Vec<Take> = spoken.iter().map(|s| Take::of(s, &folders.out)).collect();
+            redo = (0..takes.len()).filter(|&i| takes[i].bad).collect();
+            if redo.is_empty() || retake == RETAKES {
+                return Ok(takes);
+            }
+        }
+        unreachable!("the loop returns")
     }
 
     fn mix(
         &self,
         job: &Path,
         video: &Path,
-        spoken: &[SpokenLine],
+        takes: &[Take],
         starts: &[f64],
         out: &Path,
     ) -> Result<(), TransformError> {
@@ -208,11 +265,11 @@ impl Dub {
             .arg(video)
             .arg("-i")
             .arg(job.join("background.wav"));
-        for line in spoken {
-            command.arg("-i").arg(job.join("speech").join(&line.file));
+        for take in takes {
+            command.arg("-i").arg(&take.file);
         }
         command
-            .args(["-filter_complex", &mix_filter(starts)])
+            .args(["-filter_complex", &mix_filter(takes, starts)])
             .args([
                 "-map", "0:v", "-map", "[out]", "-c:v", "copy", "-c:a", "aac",
             ])
@@ -221,18 +278,11 @@ impl Dub {
     }
 
     fn ffmpeg(&self, command: &mut Command) -> Result<(), TransformError> {
-        let output = command.output().map_err(|e| {
-            TransformError::new(format!("{}: {e}", self.ffmpeg.display()))
-                .with_cause("ffmpeg isn't installed. Install it from Settings → Tools.")
-        })?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(
-                TransformError::new(String::from_utf8_lossy(&output.stderr).into_owned())
-                    .with_cause("ffmpeg couldn't work with the video."),
-            )
-        }
+        hear::run(
+            command,
+            &self.ffmpeg,
+            "ffmpeg couldn't work with the video.",
+        )
     }
 }
 
@@ -249,20 +299,30 @@ impl Transform for Dub {
         let job = self.home.join("jobs").join(&input.video_id);
         std::fs::create_dir_all(&job).map_err(|e| disk(&job, e))?;
         progress(percent(0));
-        let heard = self.hear(&job, &input.file)?;
+        let heard = hear::hear(&self.home, &self.ffmpeg, &job, &input.file)?;
         // Nothing to dub, or it's Khmer already.
         if heard.lines.is_empty() || heard.language == "km" {
             return Ok(TransformOutput::default());
         }
         progress(percent(15));
+
+        let cast = self.cast(&job, &heard, &hear::captions(&input.file))?;
+        let names = character_names(&cast.lines);
         let slots = slots(&heard.lines);
-        let mut khmer = self.translate(&job, &heard, &slots, &input.instructions)?;
+        let khmer = self.translate(&job, &cast.texts, &slots, &input.instructions)?;
+        self.actor_voices(&job, &heard.lines, &cast.texts, &names)?;
         progress(percent(20));
 
-        let mut spoken = self.speak(&job, &heard, &khmer, progress, 0)?;
+        let mut lines = merge(&heard.lines, &names, &khmer, &slots);
+        let mut takes = self.speak(&job, &lines, progress, (20, 70))?;
         for round in 1..=REWORDS {
-            let seconds: Vec<f64> = spoken.iter().map(|l| l.seconds).collect();
-            let long = too_long(&seconds, &slots);
+            let seconds: Vec<f64> = takes.iter().map(Take::seconds).collect();
+            let slots: Vec<f64> = lines.iter().map(|l| l.slot).collect();
+            // A bad take's length says nothing about the words'.
+            let long: Vec<usize> = too_long(&seconds, &slots)
+                .into_iter()
+                .filter(|&i| !takes[i].bad)
+                .collect();
             if long.is_empty() {
                 break;
             }
@@ -270,8 +330,8 @@ impl Transform for Dub {
                 .iter()
                 .map(|&i| {
                     serde_json::json!({
-                        "khmer": khmer[i],
-                        "syllables": shorter_syllables(&khmer[i], slots[i], seconds[i]),
+                        "khmer": lines[i].khmer,
+                        "syllables": shorter_syllables(&lines[i].khmer, slots[i], seconds[i]),
                     })
                 })
                 .collect();
@@ -279,16 +339,17 @@ impl Transform for Dub {
             let shorter =
                 self.ask_lines(&system, &serde_json::to_string(&asked).unwrap_or_default())?;
             for (&i, line) in long.iter().zip(shorter) {
-                khmer[i] = line;
+                lines[i].khmer = line;
             }
-            spoken = self.speak(&job, &heard, &khmer, progress, round)?;
+            let span = (60 + 10 * round, 70 + 10 * round);
+            takes = self.speak(&job, &lines, progress, span)?;
         }
         progress(percent(95));
 
-        let wanted: Vec<f64> = heard.lines.iter().map(|l| l.start).collect();
-        let seconds: Vec<f64> = spoken.iter().map(|l| l.seconds).collect();
+        let wanted: Vec<f64> = lines.iter().map(|l| l.start).collect();
+        let seconds: Vec<f64> = takes.iter().map(Take::seconds).collect();
         let out = dubbed_name(&input.file);
-        self.mix(&job, &input.file, &spoken, &place(&wanted, &seconds), &out)?;
+        self.mix(&job, &input.file, &takes, &place(&wanted, &seconds), &out)?;
         Ok(TransformOutput {
             file: Some(out),
             description: None,
@@ -296,26 +357,67 @@ impl Transform for Dub {
     }
 }
 
-/// What `hear.py` heard.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-struct Heard {
-    language: String,
-    lines: Vec<HeardLine>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-struct HeardLine {
-    start: f64,
-    end: f64,
-    text: String,
-    /// In Hz; 0 if unclear.
-    pitch: f64,
+/// Claude Code's casting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Cast {
+    #[serde(default)]
+    characters: Vec<serde_json::Value>,
+    /// Each heard line's character.
+    lines: Vec<String>,
+    /// Each heard line, with misheard words corrected.
+    #[serde(default)]
+    texts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Translation {
     instructions: String,
+    /// What was translated, so a corrected line is translated again.
+    texts: Vec<String>,
     lines: Vec<String>,
+}
+
+/// One line of the dub: one or more heard lines, said as one.
+#[derive(Debug, Clone, PartialEq)]
+struct DubLine {
+    start: f64,
+    end: f64,
+    /// The time it may take.
+    slot: f64,
+    character: String,
+    khmer: String,
+}
+
+/// A spoken line: its file, and where in it the speech is. The model often
+/// starts with half a second of silence, which would put the line late.
+#[derive(Debug, Clone, PartialEq)]
+struct Take {
+    file: PathBuf,
+    from: f64,
+    to: f64,
+    /// Silent, rushed or rambling, even after [`RETAKES`].
+    bad: bool,
+}
+
+impl Take {
+    fn of(line: &SpokenLine, out: &Path) -> Self {
+        let file = out.join(&line.file);
+        let (samples, rate) = hear::read_wav(&file).unwrap_or((Vec::new(), 1));
+        let (from, to) = hear::audible(&samples, rate, 0.0, line.seconds);
+        // A little either side, so no syllable is clipped.
+        let (from, to) = ((from - 0.05).max(0.0), (to + 0.1).min(line.seconds));
+        let voiced = voiced(&samples, rate);
+        Self {
+            file,
+            from,
+            to,
+            bad: !good_take(&line.text, voiced),
+        }
+    }
+
+    fn seconds(&self) -> f64 {
+        self.to - self.from
+    }
 }
 
 /// The time each line may take: until just before the next one starts, and
@@ -329,6 +431,98 @@ fn slots(lines: &[HeardLine]) -> Vec<f64> {
             next.max(line.end) - line.start
         })
         .collect()
+}
+
+/// One character's lines that follow each other closely become one, said in
+/// one breath: two takes back to back sound cut up.
+fn merge(heard: &[HeardLine], names: &[String], khmer: &[String], slots: &[f64]) -> Vec<DubLine> {
+    let mut merged: Vec<DubLine> = Vec::new();
+    for (i, line) in heard.iter().enumerate() {
+        if let Some(last) = merged.last_mut()
+            && last.character == names[i]
+            && line.start - last.end < MERGE_GAP
+        {
+            last.slot = line.start + slots[i] - last.start;
+            last.end = line.end;
+            last.khmer = format!("{} {}", last.khmer, khmer[i]);
+            continue;
+        }
+        merged.push(DubLine {
+            start: line.start,
+            end: line.end,
+            slot: slots[i],
+            character: names[i].clone(),
+            khmer: khmer[i].clone(),
+        });
+    }
+    merged
+}
+
+/// The cast's names as script names, which may only hold letters, digits,
+/// `-` and `_`.
+fn character_names(cast: &[String]) -> Vec<String> {
+    let mut known: Vec<(&str, String)> = Vec::new();
+    cast.iter()
+        .map(|name| {
+            if let Some((_, script)) = known.iter().find(|(n, _)| n == name) {
+                return script.clone();
+            }
+            let mut script: String = name
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if script.is_empty() || known.iter().any(|(_, s)| *s == script) {
+                script = format!("speaker{}", known.len() + 1);
+            }
+            known.push((name, script.clone()));
+            script
+        })
+        .collect()
+}
+
+/// Which of `theirs` to clone an actor's voice from: their longest lines,
+/// until about [`CLIP_SECONDS`], in the order they were said.
+fn clip_lines(heard: &[HeardLine], theirs: &[usize]) -> Vec<usize> {
+    let took = |i: usize| heard[i].end - heard[i].start;
+    let mut longest = theirs.to_vec();
+    longest.sort_by(|&a, &b| took(b).total_cmp(&took(a)));
+    let mut picked = Vec::new();
+    let mut length = 0.0;
+    for i in longest {
+        if !picked.is_empty() && length + took(i) > CLIP_SECONDS {
+            continue;
+        }
+        picked.push(i);
+        length += took(i);
+    }
+    picked.sort_unstable();
+    picked
+}
+
+/// Whether a take sounds like its words were said, from how long the voice
+/// is heard in it: not silent or rushed (garbled, or cut short), nor far
+/// longer than the words need (rambling). Khmer is said at about 15
+/// characters a second.
+fn good_take(text: &str, voiced: f64) -> bool {
+    let chars = text.chars().count() as f64;
+    voiced >= chars / 22.0 && voiced <= chars / 8.0 + 1.0
+}
+
+/// How many seconds of a take are voiced: 20 ms frames louder than -36 dB.
+fn voiced(samples: &[i16], rate: u32) -> f64 {
+    let frame = (rate / 50).max(1) as usize;
+    let loud = samples
+        .chunks(frame)
+        .filter(|f| {
+            let power = f
+                .iter()
+                .map(|&s| (f64::from(s) / 32768.0).powi(2))
+                .sum::<f64>();
+            (power / f.len() as f64).sqrt() > 0.015
+        })
+        .count();
+    loud as f64 * frame as f64 / f64::from(rate)
 }
 
 fn syllables(seconds: f64) -> usize {
@@ -363,43 +557,50 @@ fn place(wanted: &[f64], seconds: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-fn voice(pitch: f64) -> &'static str {
-    if pitch >= WOMAN_PITCH {
-        VOICES[1].0
-    } else {
-        VOICES[0].0
+/// The lines as a VoxPocket script. Each character's voice is the clip
+/// [`Dub::actor_voices`] cut, so the description is never used.
+fn script(lines: &[DubLine]) -> String {
+    let mut script = String::new();
+    for line in lines {
+        let head = format!("@{} = their actor's own voice\n", line.character);
+        if !script.contains(&head) {
+            script.push_str(&head);
+        }
     }
-}
-
-/// The lines as a VoxPocket script.
-fn script(heard: &Heard, khmer: &[String]) -> String {
-    let mut script: String = VOICES
-        .iter()
-        .map(|(name, voice)| format!("@{name} = {voice}\n"))
-        .collect();
-    for (line, text) in heard.lines.iter().zip(khmer) {
+    for line in lines {
         // A script line is one line, and can't start with a style's bracket.
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = line.khmer.split_whitespace().collect::<Vec<_>>().join(" ");
         let text = text.trim_start_matches(['(', ')', ' ']);
         let text = if text.is_empty() { "…" } else { text };
-        script.push_str(&format!("{}: {text}\n", voice(line.pitch)));
+        script.push_str(&format!("{}: {text}\n", line.character));
     }
     script
 }
 
-/// Mixes input 1 (the background) with inputs 2.. (the lines), each delayed
-/// to its start, keeping the background's length.
-fn mix_filter(starts: &[f64]) -> String {
+/// Mixes input 1 (the background) with inputs 2.. (the takes). Each take is
+/// cut to its speech, brought to one loudness, so no voice is buried, and
+/// delayed to its start; the background is lowered, and lowered more under
+/// speech.
+fn mix_filter(takes: &[Take], starts: &[f64]) -> String {
     let mut filter = String::new();
-    let mut labels = String::from("[1:a]");
-    for (i, start) in starts.iter().enumerate() {
+    let mut labels = String::new();
+    for (i, (take, start)) in takes.iter().zip(starts).enumerate() {
         let ms = (start * 1000.0).round() as u64;
-        filter.push_str(&format!("[{}:a]adelay={ms}:all=1[l{i}];", i + 2));
+        filter.push_str(&format!(
+            "[{}:a]atrim={:.3}:{:.3},asetpts=PTS-STARTPTS,aresample=44100,\
+             loudnorm=I=-14:TP=-1.5:LRA=7,aresample=44100,adelay={ms}:all=1[l{i}];",
+            i + 2,
+            take.from,
+            take.to
+        ));
         labels.push_str(&format!("[l{i}]"));
     }
     filter.push_str(&format!(
-        "{labels}amix=inputs={}:normalize=0:duration=first[out]",
-        starts.len() + 1
+        "{labels}amix=inputs={}:normalize=0:duration=longest,asplit=2[v1][v2];\
+         [1:a]volume=0.45[bg];\
+         [bg][v1]sidechaincompress=threshold=0.02:ratio=6:attack=15:release=350[duck];\
+         [duck][v2]amix=inputs=2:normalize=0:duration=first[out]",
+        takes.len()
     ));
     filter
 }
@@ -422,16 +623,17 @@ fn json_array(reply: &str) -> Option<Vec<String>> {
     serde_json::from_str(reply.get(start..=end)?).ok()
 }
 
+/// The JSON object in `reply`, which may have words around it.
+fn json_object<T: for<'de> Deserialize<'de>>(reply: &str) -> Option<T> {
+    let (start, end) = (reply.find('{')?, reply.rfind('}')?);
+    serde_json::from_str(reply.get(start..=end)?).ok()
+}
+
 fn with_instructions(base: &str, instructions: &str) -> String {
     match instructions.trim() {
         "" => base.to_owned(),
         extra => format!("{base}\n\nThe Page owner's instructions, which come first: {extra}"),
     }
-}
-
-fn not_set_up(details: String) -> TransformError {
-    TransformError::new(details)
-        .with_cause("The Dub isn't set up. Install the voice models in Settings → Tools.")
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -451,28 +653,106 @@ fn disk(path: &Path, error: std::io::Error) -> TransformError {
 mod tests {
     use super::*;
 
-    fn line(start: f64, end: f64, pitch: f64) -> HeardLine {
+    fn line(start: f64, end: f64) -> HeardLine {
         HeardLine {
             start,
             end,
             text: "words".into(),
-            pitch,
+            pitch: 0.0,
         }
+    }
+
+    fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
+        items.map(String::from).into()
     }
 
     #[test]
     fn a_line_may_run_until_just_before_the_next() {
-        let lines = [
-            line(1.0, 2.0, 0.0),
-            line(4.0, 4.5, 0.0),
-            line(4.6, 5.0, 0.0),
-        ];
+        let lines = [line(1.0, 2.0), line(4.0, 4.5), line(4.6, 5.0)];
         let slots = slots(&lines);
         assert!((slots[0] - 2.9).abs() < 1e-9);
         // The next starts too soon: the line keeps its own length.
         assert!((slots[1] - 0.5).abs() < 1e-9);
         // The last gets a little after it.
         assert!((slots[2] - 1.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn one_characters_close_lines_are_said_as_one() {
+        let heard = [
+            line(0.0, 1.0),
+            line(1.2, 2.0),
+            line(2.1, 3.0),
+            line(5.0, 6.0),
+        ];
+        let names = strings(["mom", "mom", "ellie", "ellie"]);
+        let khmer = strings(["ក", "ខ", "គ", "ឃ"]);
+        let merged = merge(&heard, &names, &khmer, &slots(&heard));
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].khmer, "ក ខ");
+        // Until just before Ellie starts.
+        assert!((merged[0].slot - 2.0).abs() < 1e-9);
+        // Ellie's two are 2 s apart: kept apart.
+        assert_eq!(merged[1].khmer, "គ");
+    }
+
+    #[test]
+    fn cast_names_become_script_names() {
+        let cast = strings(["Mom", "Ellie's Date", "Mom", "???", "mom!"]);
+        assert_eq!(
+            character_names(&cast),
+            ["mom", "elliesdate", "mom", "speaker3", "speaker4"]
+        );
+    }
+
+    #[test]
+    fn an_actors_voice_is_cut_from_their_longest_lines() {
+        let heard = [
+            line(0.0, 1.0),
+            line(2.0, 6.0),
+            line(7.0, 9.0),
+            line(10.0, 11.5),
+        ];
+        // 4 s + 2 s fills it; then only lines that still fit.
+        assert_eq!(clip_lines(&heard, &[0, 1, 2, 3]), vec![1, 2]);
+        // One long line is taken whole.
+        assert_eq!(clip_lines(&[line(0.0, 9.0)], &[0]), vec![0]);
+    }
+
+    #[test]
+    fn silent_rushed_or_rambling_takes_are_bad() {
+        let text = "ក".repeat(30);
+        assert!(good_take(&text, 2.0));
+        assert!(!good_take(&text, 0.0), "silent");
+        assert!(!good_take(&text, 1.0), "rushed");
+        assert!(!good_take(&text, 6.0), "rambling");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take.wav");
+        // Half a second of tone between two of silence, at 16 kHz.
+        let mut samples = vec![0i16; 8000];
+        samples.extend((0..8000).map(|i| if i % 40 < 20 { 8000 } else { -8000 }));
+        samples.extend(vec![0i16; 8000]);
+        let mut wav =
+            b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data"
+                .to_vec();
+        wav.extend((samples.len() as u32 * 2).to_le_bytes());
+        wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        std::fs::write(&path, wav).unwrap();
+        let line = SpokenLine {
+            file: "take.wav".into(),
+            character: "mom".into(),
+            style: None,
+            text: "ក".repeat(10),
+            seconds: 1.5,
+        };
+        let take = Take::of(&line, dir.path());
+        // Cut to the speech, a little either side.
+        assert!(
+            (take.from - 0.45).abs() < 0.03 && (take.to - 1.1).abs() < 0.03,
+            "{take:?}"
+        );
+        assert!(!take.bad, "0.5 s voiced suits 10 characters");
     }
 
     #[test]
@@ -489,35 +769,43 @@ mod tests {
     }
 
     #[test]
-    fn the_voice_follows_the_pitch() {
-        assert_eq!(voice(120.0), "man");
-        assert_eq!(voice(0.0), "man");
-        assert_eq!(voice(210.0), "woman");
-    }
-
-    #[test]
     fn the_script_parses_and_keeps_line_order() {
-        let heard = Heard {
-            language: "ja".into(),
-            lines: vec![line(0.0, 1.0, 100.0), line(1.0, 2.0, 220.0)],
+        let dub = |character: &str, khmer: &str| DubLine {
+            start: 0.0,
+            end: 1.0,
+            slot: 1.0,
+            character: character.into(),
+            khmer: khmer.into(),
         };
-        let source = script(&heard, &["(សួស្តី\nបង".into(), "  ".into()]);
+        let source = script(&[dub("mom", "(សួស្តី\nបង"), dub("ellie", "  "), dub("mom", "ក")]);
         let script = Script::parse(&source).unwrap();
         let lines = script.lines();
         assert_eq!(
             (lines[0].character.as_str(), lines[0].text.as_str()),
-            ("man", "សួស្តី បង")
+            ("mom", "សួស្តី បង")
         );
-        assert_eq!(lines[1].character, "woman");
+        assert_eq!(lines[1].character, "ellie");
+        assert_eq!(script.characters().len(), 2);
     }
 
     #[test]
-    fn lines_are_mixed_at_their_starts_over_the_background() {
-        assert_eq!(
-            mix_filter(&[0.5, 2.0]),
-            "[2:a]adelay=500:all=1[l0];[3:a]adelay=2000:all=1[l1];\
-             [1:a][l0][l1]amix=inputs=3:normalize=0:duration=first[out]"
+    fn lines_are_evened_and_mixed_over_a_ducked_background() {
+        let take = |from, to| Take {
+            file: "a.wav".into(),
+            from,
+            to,
+            bad: false,
+        };
+        let filter = mix_filter(&[take(0.4, 1.2), take(0.0, 1.0)], &[0.5, 2.0]);
+        assert!(
+            filter.starts_with(
+                "[2:a]atrim=0.400:1.200,asetpts=PTS-STARTPTS,aresample=44100,loudnorm="
+            )
         );
+        assert!(filter.contains("adelay=500:all=1[l0];[3:a]"));
+        assert!(filter.contains("adelay=2000:all=1[l1];[l0][l1]amix=inputs=2"));
+        assert!(filter.contains("[bg][v1]sidechaincompress"));
+        assert!(filter.ends_with("[duck][v2]amix=inputs=2:normalize=0:duration=first[out]"));
     }
 
     #[test]
@@ -527,6 +815,11 @@ mod tests {
             Some(vec!["ក".into(), "ខ".into()])
         );
         assert_eq!(json_array("no list"), None);
+        let cast: Cast = json_object(r#"Sure: {"lines": ["Mom"], "texts": ["Hi."]} ok"#).unwrap();
+        assert_eq!(
+            (cast.lines, cast.texts),
+            (strings(["Mom"]), strings(["Hi."]))
+        );
         assert_eq!(
             dubbed_name(Path::new("/l/abc.mp4")),
             PathBuf::from("/l/abc.km.mp4")

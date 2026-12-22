@@ -280,6 +280,32 @@ impl YtDlpFetcher {
             .join(format!("fetch-{}-{n}.info.json", std::process::id()))
     }
 
+    /// Saves the video's captions beside it as `<id>.<language>.srt`, for the
+    /// Dub: a creator's own and YouTube's automatic ones, in English and in
+    /// the language spoken (`-orig`). Best effort: many videos have none, and
+    /// a fetch never fails for want of them.
+    fn save_captions(&self, url: &str) {
+        let _ = Command::new(&self.yt_dlp)
+            .args(["--ignore-config", "--no-playlist", "--skip-download"])
+            .args([
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                "en.*,.*-orig",
+            ])
+            .args(["--sub-format", "srt/best", "--convert-subs", "srt"])
+            .args(["--socket-timeout", "20", "--ffmpeg-location"])
+            .arg(&self.ffmpeg)
+            .arg("-o")
+            .arg(self.library.join("%(id)s.%(ext)s"))
+            .arg("--")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     /// Grabs a frame half a second in (or the first, for a shorter video).
     fn make_poster(&self, video: &Path, poster: &Path) -> Option<PathBuf> {
         let status = Command::new(&self.ffmpeg)
@@ -393,6 +419,7 @@ impl Fetcher for YtDlpFetcher {
             })?
             .len();
         let poster = self.make_poster(&file, &file.with_extension("jpg"));
+        self.save_captions(url);
         Ok(FetchedVideo {
             video_id: metadata.video_id,
             author: metadata.author,

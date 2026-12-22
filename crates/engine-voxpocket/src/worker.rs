@@ -1,4 +1,4 @@
-//! The background Python process that holds the model.
+//! The background process that holds the model: `voxpocket-worker`.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,25 +45,19 @@ pub(crate) struct Worker {
 
 impl Worker {
     pub fn start(engine: &VoxPocket) -> Result<Self, EngineError> {
-        if !engine.model.is_dir() {
+        if !engine.model.is_file() {
             return Err(not_set_up(format!(
                 "No model at {}",
                 engine.model.display()
             )));
         }
-        let mut child = Command::new(&engine.python)
-            // Isolated, so the Owner's own Python settings don't leak in.
-            .args(["-I", "-c", include_str!("worker.py")])
+        let mut child = Command::new(&engine.worker)
             .arg(&engine.model)
-            // The model is already on disk: never go looking for it online.
-            .env("HF_HUB_OFFLINE", "1")
-            // Lets the few operations a Mac's GPU lacks run on its CPU.
-            .env("PYTORCH_ENABLE_MPS_FALLBACK", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| not_set_up(format!("{}: {e}", engine.python.display())))?;
+            .map_err(|e| not_set_up(format!("{}: {e}", engine.worker.display())))?;
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");

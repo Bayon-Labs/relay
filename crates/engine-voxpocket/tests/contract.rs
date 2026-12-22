@@ -1,4 +1,4 @@
-//! VoxPocket against a fake `python` that answers like `worker.py` and writes
+//! VoxPocket against a fake `voxpocket-worker` and writes
 //! a one-second WAV for every job.
 
 use std::os::unix::fs::PermissionsExt;
@@ -37,16 +37,16 @@ done"#
     /// A fake that runs `body` (sh), with `$dir` set.
     fn running(body: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let python = dir.path().join("python");
+        let worker = dir.path().join("voxpocket-worker");
         std::fs::write(
-            &python,
+            &worker,
             format!("#!/bin/sh\ndir='{}'\n{body}\n", dir.path().display()),
         )
         .unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(dir.path().join("second.wav"), one_second()).unwrap();
-        std::fs::create_dir(dir.path().join("model")).unwrap();
-        let engine = VoxPocket::new(python, dir.path().join("model"));
+        std::fs::write(dir.path().join("model.gguf"), "").unwrap();
+        let engine = VoxPocket::new(worker, dir.path().join("model.gguf"));
         Self { dir, engine }
     }
 
@@ -226,33 +226,33 @@ fn a_clip_without_its_words_is_explained() {
 fn lines_finished_before_a_failure_are_kept() {
     // Speaks both voices and one line, then fails.
     let setup = Setup::new();
-    let python = setup.path("python");
-    let works = std::fs::read_to_string(&python).unwrap();
+    let worker = setup.path("voxpocket-worker");
+    let works = std::fs::read_to_string(&worker).unwrap();
     let fails = works.replace(
         "  audio=",
         "  [ $(wc -l < \"$dir/jobs\") -gt 3 ] && \
          echo '{\"event\":\"failed\",\"kind\":\"model\",\"details\":\"boom\"}' && exit\n  audio=",
     );
-    std::fs::write(&python, fails).unwrap();
+    std::fs::write(&worker, fails).unwrap();
     let error = setup.try_speak(SCENE, &[]).unwrap_err();
     assert_eq!(error.details, "boom");
 
-    std::fs::write(&python, works).unwrap();
+    std::fs::write(&worker, works).unwrap();
     assert_eq!(setup.texts(SCENE, &[]), ["ពីរ", "បី"]);
 }
 
 #[test]
 fn not_being_set_up_says_how_to_fix_it() {
     let mut setup = Setup::new();
-    let model = setup.path("model");
+    let model = setup.path("model.gguf");
     setup.engine = VoxPocket::new(setup.path("missing"), &model);
-    assert!(setup.cause().contains("make voice-setup"), "no Python");
-    setup.engine = VoxPocket::new(setup.path("python"), setup.path("missing"));
+    assert!(setup.cause().contains("make voice-setup"), "no worker");
+    setup.engine = VoxPocket::new(setup.path("voxpocket-worker"), setup.path("missing"));
     assert!(setup.cause().contains("make voice-setup"), "no model");
 
-    let no_library =
-        Setup::running(r#"echo '{"event":"failed","kind":"setup","details":"No module"}'"#);
-    assert!(no_library.cause().contains("make voice-setup"));
+    let unloadable =
+        Setup::running(r#"echo '{"event":"failed","kind":"setup","details":"bad GGUF"}'"#);
+    assert!(unloadable.cause().contains("make voice-setup"));
 }
 
 #[test]

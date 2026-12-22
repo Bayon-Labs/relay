@@ -95,12 +95,17 @@ impl Workspace {
             (None, false) => "Not installed",
         };
         let note = state.installing.as_ref().map(|progress| match progress {
-            Some(p) => format!(
-                "{} · {:.1} GB so far",
-                p.step.trim_end_matches("..."),
-                p.bytes as f64 / 1e9
+            Some(p) => (
+                format!(
+                    "{} · {:.2} of {:.2} GB · {}%",
+                    p.step.trim_end_matches("..."),
+                    p.bytes as f64 / 1e9,
+                    vidpipe_engine_voxpocket::INSTALL_BYTES as f64 / 1e9,
+                    p.percent()
+                ),
+                Some(p.percent()),
             ),
-            None => "Starting…".to_owned(),
+            None => ("Starting…".to_owned(), None),
         });
         v_flex()
             .gap_2()
@@ -119,9 +124,17 @@ impl Workspace {
                     )
                     .child(crate::ui::tag(status, crate::theme::Palette::light_grey())),
             )
-            .when_some(note, |this, note| {
+            .when_some(note, |this, (note, percent)| {
                 this.child(div().text_xs().text_color(muted).child(note))
-                    .child(Progress::new("voice-models-progress").loading(true))
+                    .child(match percent {
+                        Some(percent) => {
+                            crate::ui::meter(percent as f32 / 100.0, crate::theme::Palette::white())
+                                .into_any_element()
+                        }
+                        None => Progress::new("voice-models-progress")
+                            .loading(true)
+                            .into_any_element(),
+                    })
             })
             .when_some(state.error.as_ref(), |this, error| {
                 this.child(
@@ -139,7 +152,7 @@ impl Workspace {
             })
             .when(!state.installed, |this| {
                 this.child(div().text_xs().text_color(muted).child(
-                    "About 5.5 GB. Jobs wait at the Dub until these are installed; \
+                    "A 1.7 GB download. Jobs wait at the Dub until these are installed; \
                          turn the Dub off in Settings → Claude to skip it.",
                 ))
                 .child(

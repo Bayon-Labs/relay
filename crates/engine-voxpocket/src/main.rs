@@ -1,15 +1,17 @@
 //! `khmer-voice scene.txt`: speaks a script from the terminal.
+//! `khmer-voice --install`: downloads the voice models, as Settings → Tools does.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use vidpipe_engine_voxpocket::{Folders, Progress, Script, VoxPocket, home};
+use vidpipe_engine_voxpocket::{Folders, Progress, Script, VoxPocket, home, install};
 
 const USAGE: &str = "\
 Speaks a Khmer script with VoxPocket, one WAV per line.
 
 Usage: khmer-voice <script.txt> [options]
+       khmer-voice --install     download the voice models (about 1.7 GB)
 
   --out <folder>     where the audio goes (default: the script's name, beside it)
   --voices <folder>  the characters' voices (default: <out>/voices). Use the same
@@ -27,6 +29,27 @@ fn main() -> ExitCode {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if args == ["--install"] {
+        let mut last = String::new();
+        let done = install(&home(), &mut |p| {
+            if p.step != last {
+                println!("{}", p.step);
+                last = p.step.clone();
+            }
+            print!("\r{:>3}% ", p.percent());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        });
+        return match done {
+            Ok(()) => {
+                println!("\rInstalled in {}", home().display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("\n{}\n\n{}", e.cause, e.details);
+                ExitCode::FAILURE
+            }
+        };
     }
     match parse_args(args).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,

@@ -6835,9 +6835,12 @@ name = "vidpipe-engine-voxpocket"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -6911,6 +6914,7 @@ dependencies = [
  "dirs",
  "serde",
  "serde_json",
+ "tempfile",
  "vidpipe-core",
  "vidpipe-engine-claude",
  "vidpipe-engine-voxpocket",
