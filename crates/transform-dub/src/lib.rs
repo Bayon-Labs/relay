@@ -230,61 +230,142 @@ impl Dub {
     }
 
     /// Speaks every line, then speaks again the takes that came out bad, up
-    /// to [`RETAKES`] times.
+    /// to [`RETAKES`] times, each time ending the line a little differently:
+    /// the same words and voice tend to fail the same way. A line still bad
+    /// after that keeps its least bad take. Every take is kept on disk under
+    /// its words, so after a restart nothing is spoken twice.
     fn speak(
         &self,
         job: &Path,
         lines: &[DubLine],
         progress: &mut dyn FnMut(TransformProgress),
         (from, to): (usize, usize),
+        label: &str,
     ) -> Result<Vec<Take>, TransformError> {
-        let script = Script::parse(&script(lines)).map_err(|e| {
-            TransformError::new(e.to_string()).with_cause("A Khmer line can't be spoken.")
-        })?;
         let folders = Folders {
             out: job.join("speech"),
             voices: job.join("voices"),
         };
         let total = lines.len().max(1);
         let chars: Vec<usize> = lines.iter().map(|l| l.khmer.chars().count()).collect();
-        let mut redo = Vec::new();
-        for retake in 0.. {
+        // Which ending each line is said with: 0 is as written.
+        let mut ending = vec![0; lines.len()];
+        // How bad each line's take was with each ending.
+        let mut badness: Vec<Vec<f64>> = vec![Vec::new(); lines.len()];
+        let mut redo: Vec<usize> = Vec::new();
+        // The first pass takes most of the span, each retake a share of the
+        // rest, so the bar only ever moves forward.
+        let span = (to - from) as f64;
+        let first_share = 0.7;
+        let each = span * (1. - first_share) / RETAKES as f64;
+        for retake in 0..=RETAKES + 1 {
+            // After the last retake: one more pass, all kept takes, to put
+            // each line's least bad take in place.
+            let settle = retake == RETAKES + 1;
+            if settle {
+                let mut changed = false;
+                for i in redo.iter().copied() {
+                    let best = (0..badness[i].len())
+                        .min_by(|&a, &b| badness[i][a].total_cmp(&badness[i][b]))
+                        .unwrap_or(0);
+                    changed |= best != ending[i];
+                    ending[i] = best;
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let said: Vec<DubLine> = lines
+                .iter()
+                .zip(&ending)
+                .map(|(line, &e)| DubLine {
+                    khmer: format!("{}{}", line.khmer.trim_end(), ENDINGS[e]),
+                    ..line.clone()
+                })
+                .collect();
+            let script = Script::parse(&script(&said)).map_err(|e| {
+                TransformError::new(e.to_string()).with_cause("A Khmer line can't be spoken.")
+            })?;
             let mut pace = Pace::default();
             let mut started = Instant::now();
-            let what = if retake == 0 {
-                "Speaking"
+            let (start, width) = match retake {
+                0 => (from as f64, span * first_share),
+                _ => (
+                    from as f64 + span * first_share + each * (retake - 1).min(RETAKES - 1) as f64,
+                    each,
+                ),
+            };
+            let at =
+                |done: usize, of: usize| (start + width * done as f64 / of.max(1) as f64) as usize;
+            // On a retake only the bad lines are spoken, so count those.
+            let wanted: Vec<usize> = if retake == 0 {
+                (0..total).collect()
             } else {
-                "Speaking again"
+                redo.clone()
+            };
+            let rest = |next: usize| -> Vec<usize> {
+                wanted
+                    .iter()
+                    .filter(|&&i| i >= next)
+                    .map(|&i| chars[i])
+                    .collect()
+            };
+            let step_for = |index: usize| match retake {
+                0 => format!("{label} {} of {total}", index + 1),
+                _ => {
+                    let k = wanted.iter().position(|&i| i == index).map_or(0, |k| k + 1);
+                    format!("Speaking a bad take again, {k} of {}", wanted.len())
+                }
+            };
+            let done_by = |index: usize| match retake {
+                0 => index,
+                _ => wanted.iter().filter(|&&i| i < index).count(),
             };
             let spoken = self
                 .voice
-                .speak(&script, &folders, &redo, &mut |step| match step {
-                    Progress::Loading => progress(report("Loading the voice", from, None)),
+                .speak(&script, &folders, &[], &mut |step| match step {
+                    Progress::Loading => progress(report("Loading the voice", at(0, 1), None)),
                     Progress::Speaking { index } => {
                         started = Instant::now();
-                        let left = pace.left(&chars[index..]);
-                        let step = format!("{what} {} of {total}", index + 1);
-                        progress(report(&step, from + (to - from) * index / total, left));
+                        let left = pace.left(&rest(index));
+                        progress(report(
+                            &step_for(index),
+                            at(done_by(index), wanted.len()),
+                            left,
+                        ));
                     }
                     Progress::Spoken { index, reused } => {
                         if !reused {
                             pace.spoke(chars[index], started.elapsed());
                         }
-                        let left = pace.left(&chars[index + 1..]);
-                        let step = format!("{what} {} of {total}", index + 1);
-                        progress(report(
-                            &step,
-                            from + (to - from) * (index + 1) / total,
-                            left,
-                        ));
+                        // A kept line passing by on a retake says nothing new.
+                        if retake == 0 || wanted.contains(&index) {
+                            let left = pace.left(&rest(index + 1));
+                            progress(report(
+                                &step_for(index),
+                                at(done_by(index + 1), wanted.len()),
+                                left,
+                            ));
+                        }
                     }
                     Progress::MakingVoice(_) => {}
                 })
                 .map_err(|e| TransformError::new(e.details).with_cause(e.cause))?;
             let takes: Vec<Take> = spoken.iter().map(|s| Take::of(s, &folders.out)).collect();
-            redo = (0..takes.len()).filter(|&i| takes[i].bad).collect();
-            if redo.is_empty() || retake == RETAKES {
+            if settle {
                 return Ok(takes);
+            }
+            for &i in &wanted {
+                badness[i].push(takes[i].badness);
+            }
+            redo = (0..takes.len()).filter(|&i| takes[i].bad()).collect();
+            if redo.is_empty() {
+                return Ok(takes);
+            }
+            if retake < RETAKES {
+                for &i in &redo {
+                    ending[i] = retake + 1;
+                }
             }
         }
         unreachable!("the loop returns")
@@ -357,14 +438,14 @@ impl Transform for Dub {
         progress(report("Cutting each actor's voice", 19, guess));
 
         let mut lines = merge(&heard.lines, &names, &khmer, &slots);
-        let mut takes = self.speak(&job, &lines, progress, (20, 70))?;
+        let mut takes = self.speak(&job, &lines, progress, (20, 70), "Speaking")?;
         for round in 1..=REWORDS {
             let seconds: Vec<f64> = takes.iter().map(Take::seconds).collect();
             let slots: Vec<f64> = lines.iter().map(|l| l.slot).collect();
             // A bad take's length says nothing about the words'.
             let long: Vec<usize> = too_long(&seconds, &slots)
                 .into_iter()
-                .filter(|&i| !takes[i].bad)
+                .filter(|&i| !takes[i].bad())
                 .collect();
             if long.is_empty() {
                 break;
@@ -390,7 +471,7 @@ impl Transform for Dub {
                 lines[i].khmer = line;
             }
             let span = (60 + 10 * round, 70 + 10 * round);
-            takes = self.speak(&job, &lines, progress, span)?;
+            takes = self.speak(&job, &lines, progress, span, "Speaking the shorter lines")?;
         }
         progress(report("Mixing", 95, Some(Duration::from_secs(10))));
 
@@ -443,8 +524,9 @@ struct Take {
     file: PathBuf,
     from: f64,
     to: f64,
-    /// Silent, rushed or rambling, even after [`RETAKES`].
-    bad: bool,
+    /// How far it is from a good take: 0 for good, else the seconds of
+    /// speech it's short of or over (silent, rushed or rambling).
+    badness: f64,
 }
 
 impl Take {
@@ -459,8 +541,12 @@ impl Take {
             file,
             from,
             to,
-            bad: !good_take(&line.text, voiced),
+            badness: badness(&line.text, voiced),
         }
+    }
+
+    fn bad(&self) -> bool {
+        self.badness > 0.0
     }
 
     fn seconds(&self) -> f64 {
@@ -552,10 +638,15 @@ fn clip_lines(heard: &[HeardLine], theirs: &[usize]) -> Vec<usize> {
 /// is heard in it: not silent or rushed (garbled, or cut short), nor far
 /// longer than the words need (rambling). Khmer is said at about 15
 /// characters a second.
-fn good_take(text: &str, voiced: f64) -> bool {
+fn badness(text: &str, voiced: f64) -> f64 {
     let chars = text.chars().count() as f64;
-    voiced >= chars / 22.0 && voiced <= chars / 8.0 + 1.0
+    let (least, most) = (chars / 22.0, chars / 8.0 + 1.0);
+    (least - voiced).max(voiced - most).max(0.0)
 }
+
+/// How a line ends on each try: as written, then with a full stop, then
+/// with an exclamation mark.
+const ENDINGS: [&str; RETAKES + 1] = ["", "។", "!"];
 
 /// How many seconds of a take are voiced: 20 ms frames louder than -36 dB.
 fn voiced(samples: &[i16], rate: u32) -> f64 {
@@ -797,10 +888,13 @@ mod tests {
     #[test]
     fn silent_rushed_or_rambling_takes_are_bad() {
         let text = "ក".repeat(30);
-        assert!(good_take(&text, 2.0));
-        assert!(!good_take(&text, 0.0), "silent");
-        assert!(!good_take(&text, 1.0), "rushed");
-        assert!(!good_take(&text, 6.0), "rambling");
+        assert_eq!(badness(&text, 2.0), 0.0);
+        assert!(
+            badness(&text, 0.0) > badness(&text, 1.0),
+            "silent is worse than rushed"
+        );
+        assert!(badness(&text, 1.0) > 0.0, "rushed");
+        assert!(badness(&text, 6.0) > 0.0, "rambling");
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("take.wav");
@@ -827,7 +921,7 @@ mod tests {
             (take.from - 0.45).abs() < 0.03 && (take.to - 1.1).abs() < 0.03,
             "{take:?}"
         );
-        assert!(!take.bad, "0.5 s voiced suits 10 characters");
+        assert!(!take.bad(), "0.5 s voiced suits 10 characters");
     }
 
     #[test]
@@ -879,7 +973,7 @@ mod tests {
             file: "a.wav".into(),
             from,
             to,
-            bad: false,
+            badness: 0.0,
         };
         let filter = mix_filter(&[take(0.4, 1.2), take(0.0, 1.0)], &[0.5, 2.0]);
         assert!(
