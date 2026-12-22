@@ -12,3 +12,6 @@ serde_json = "1.0.157"
 vidpipe-core.workspace = true
 vidpipe-engine-claude.workspace = true
 vidpipe-engine-voxpocket.workspace = true
+
+[dev-dependencies]
+dirs.workspace = true
