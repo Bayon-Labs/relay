@@ -17,6 +17,7 @@ use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{Command, Settings};
 use vidpipe_engine_claude::{ClaudeCode, HASHTAGS, Resets, TRANSLATE, Window as UsageWindow};
+use vidpipe_transform_dub::DUB;
 
 use super::Workspace;
 use super::history_view::local_time;
@@ -58,6 +59,7 @@ impl ClaudeSettings {
                             TRANSLATE => {
                                 "Instructions, e.g. playful tone, keep brand names in English"
                             }
+                            DUB => "Instructions, e.g. keep character names as they are",
                             _ => "Instructions, e.g. always include #ខ្មែរ",
                         })
                         .default_value(saved)
@@ -74,7 +76,11 @@ impl ClaudeSettings {
     }
 }
 
-const TRANSFORMS: [(&str, &str); 2] = [
+const TRANSFORMS: [(&str, &str); 3] = [
+    (
+        DUB,
+        "Replace the speech with Khmer speech, keeping the music (needs `make voice-setup`)",
+    ),
     (
         TRANSLATE,
         "Translate the Description into Khmer, dropping the video's own hashtags",
@@ -191,7 +197,7 @@ impl Workspace {
                     .child(ui::field_label("Transforms"))
                     .children(transforms)
                     .child(div().text_xs().text_color(muted).child(
-                        "Run by Claude Code on this Mac. A switch or Instructions apply to \
+                        "Run by Claude Code on this Mac; the Dub also by Local Models. A switch or Instructions apply to \
                          Jobs that haven't reached that Transform yet.",
                     )),
             )

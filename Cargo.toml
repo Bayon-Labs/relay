@@ -17,6 +17,8 @@ vidpipe-secrets-keychain = { path = "crates/secrets-keychain" }
 vidpipe-library-fs = { path = "crates/library-fs" }
 vidpipe-notifier-macos = { path = "crates/notifier-macos" }
 vidpipe-engine-claude = { path = "crates/engine-claude" }
+vidpipe-engine-voxpocket = { path = "crates/engine-voxpocket" }
+vidpipe-transform-dub = { path = "crates/transform-dub" }
 url = "2.5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"

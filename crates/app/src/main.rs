@@ -25,6 +25,7 @@ use vidpipe_notifier_macos::MacNotifier;
 use vidpipe_publisher_facebook::GraphPublisher;
 use vidpipe_secrets_keychain::KeychainSecrets;
 use vidpipe_store_sqlite::SqliteStore;
+use vidpipe_transform_dub::Dub;
 
 use crate::job_view::JobWorker;
 use crate::workspace::Workspace;
@@ -40,7 +41,13 @@ fn main() {
 
             // The Transforms each Job runs between Fetch and Review, in order.
             let claude = ClaudeCode::default();
+            let tools = ManagedTools::new(support_dir());
             let transforms: Vec<Box<dyn Transform>> = vec![
+                Box::new(Dub::new(
+                    claude.clone(),
+                    vidpipe_engine_voxpocket::home(),
+                    tools.path(Tool::Ffmpeg),
+                )),
                 Box::new(Translate(claude.clone())),
                 Box::new(Hashtags(claude.clone())),
             ];
@@ -49,7 +56,6 @@ fn main() {
                 p.with_transforms(names)
                     .with_library(DiskLibrary::new(), library_dir())
             });
-            let tools = ManagedTools::new(support_dir());
             let library = pipeline
                 .as_ref()
                 .map(|p| p.read_model().library.folder.clone())

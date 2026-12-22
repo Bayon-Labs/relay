@@ -38,6 +38,9 @@ crates/
                  Khmer script, one WAV per line, through a background Python process.
                  Not wired into the app yet; `khmer-voice` runs it from the terminal.
                  Contract tests run a fake `python`.
+  transform-dub/  vidpipe-transform-dub: the Dub Transform. Hears the speech (Whisper and a
+                 separator in VoxPocket's Python), translates it with Claude Code, speaks
+                 it with VoxPocket, rewords long lines shorter, mixes over the music.
   app/           vidpipe-app: thin GPUI app (binary `vidpipe`). Renders the read model,
                  sends commands. No domain logic.
 ```

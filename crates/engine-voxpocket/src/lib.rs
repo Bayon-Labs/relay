@@ -91,6 +91,19 @@ pub struct Folders {
     pub voices: PathBuf,
 }
 
+/// Where `setup.sh` puts VoxPocket: `~/Library/Application Support/vidpipe/voxpocket`
+/// on macOS, or `VIDPIPE_VOXPOCKET`.
+pub fn home() -> PathBuf {
+    std::env::var_os("VIDPIPE_VOXPOCKET").map_or_else(
+        || {
+            dirs::data_dir()
+                .unwrap_or_else(|| Path::new(".").into())
+                .join("vidpipe/voxpocket")
+        },
+        PathBuf::from,
+    )
+}
+
 /// Runs VoxPocket.
 #[derive(Debug, Clone)]
 pub struct VoxPocket {

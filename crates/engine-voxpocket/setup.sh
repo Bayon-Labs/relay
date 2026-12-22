@@ -51,4 +51,20 @@ snapshot_download(model, revision=revision, local_dir=folder,
                   ignore_patterns=["checkpoints/*", "images/*"])
 PYTHON
 
+# What the Khmer dub hears with: Whisper for the words and their timing, and a
+# separator that splits the speech from the music.
+echo "Installing the dub's hearing (Whisper, about 450 MB)..."
+"$python" -m pip install --quiet mlx-whisper sherpa-onnx
+"$python" - "$home/whisper" <<'PYTHON'
+import sys
+from huggingface_hub import snapshot_download
+
+snapshot_download("mlx-community/whisper-large-v3-turbo-q4", local_dir=sys.argv[1])
+PYTHON
+if [ ! -f "$home/separator.onnx" ]; then
+    curl -fL --progress-bar -o "$home/separator.onnx.part" \
+        https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR-MDX-NET-Voc_FT.onnx
+    mv "$home/separator.onnx.part" "$home/separator.onnx"
+fi
+
 echo "VoxPocket is ready in $home"

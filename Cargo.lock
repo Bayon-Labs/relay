@@ -6802,12 +6802,14 @@ dependencies = [
  "serde_json",
  "vidpipe-core",
  "vidpipe-engine-claude",
+ "vidpipe-engine-voxpocket",
  "vidpipe-fetcher-ytdlp",
  "vidpipe-library-fs",
  "vidpipe-notifier-macos",
  "vidpipe-publisher-facebook",
  "vidpipe-secrets-keychain",
  "vidpipe-store-sqlite",
+ "vidpipe-transform-dub",
 ]
 
 [[package]]
@@ -6900,6 +6902,17 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "vidpipe-core",
+]
+
+[[package]]
+name = "vidpipe-transform-dub"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vidpipe-core",
+ "vidpipe-engine-claude",
+ "vidpipe-engine-voxpocket",
 ]
 
 [[package]]

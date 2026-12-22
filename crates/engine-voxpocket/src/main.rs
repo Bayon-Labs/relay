@@ -1,10 +1,10 @@
 //! `khmer-voice scene.txt`: speaks a script from the terminal.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use vidpipe_engine_voxpocket::{Folders, Progress, Script, VoxPocket};
+use vidpipe_engine_voxpocket::{Folders, Progress, Script, VoxPocket, home};
 
 const USAGE: &str = "\
 Speaks a Khmer script with VoxPocket, one WAV per line.
@@ -119,17 +119,4 @@ fn run(args: Args) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-/// Where `setup.sh` puts VoxPocket: `~/Library/Application Support/vidpipe/voxpocket`
-/// on macOS, or `VIDPIPE_VOXPOCKET`.
-fn home() -> PathBuf {
-    std::env::var_os("VIDPIPE_VOXPOCKET").map_or_else(
-        || {
-            dirs::data_dir()
-                .unwrap_or_else(|| Path::new(".").into())
-                .join("vidpipe/voxpocket")
-        },
-        PathBuf::from,
-    )
 }

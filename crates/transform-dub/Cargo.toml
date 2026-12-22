@@ -1,0 +1,14 @@
+[package]
+name = "vidpipe-transform-dub"
+description = "The Dub Transform: Khmer speech over the video's own music, heard and spoken by Local Models, translated by Claude Code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+vidpipe-core.workspace = true
+vidpipe-engine-claude.workspace = true
+vidpipe-engine-voxpocket.workspace = true

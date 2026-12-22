@@ -81,7 +81,7 @@ At **Review**, the **Owner** tells the **Engine** how to change the **Descriptio
 _Avoid_: Regenerate, re-prompt
 
 **Engine**:
-What runs a **Transform**: either a **Local Model** or a **CLI Agent**, chosen per **Transform** by the **Owner**.
+What runs one step of a **Transform**: either a **Local Model** or a **CLI Agent**. A **Dub** uses both: a **CLI Agent** translates, **Local Models** hear and speak.
 _Avoid_: Provider, backend, AI
 
 **Local Model**:
@@ -91,6 +91,10 @@ _Avoid_: Offline model, LLM (when meaning any engine)
 **CLI Agent**:
 A command-line AI agent the **Owner** already uses, such as Claude Code, run in the background as an **Engine**.
 _Avoid_: Cloud model, API
+
+**Dub**:
+A **Transform** that replaces the speech in the video with Khmer speech, keeping the original music and effects. A line too long for its moment is reworded shorter, never sped up.
+_Avoid_: Voice-over (the original voices stay audible underneath), translation (that's the **Description**)
 
 **Cover**:
 The still image shown for a **Reel** or **Page Video** before it plays. Facebook picks it for now; a future **Transform** will design it.
