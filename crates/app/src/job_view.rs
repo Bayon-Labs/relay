@@ -285,7 +285,10 @@ pub fn render_job_progress(job: &Job, now: SystemTime, cx: &Context<Workspace>) 
                 .child(label),
         )
         .child(match percent {
-            Some(percent) => ui::meter(percent as f32 / 100.0, Palette::white()).into_any_element(),
+            Some(percent) => {
+                ui::live_meter("job-progress", percent as f32 / 100.0, Palette::white())
+                    .into_any_element()
+            }
             None => Progress::new("job-progress")
                 .loading(true)
                 .into_any_element(),

@@ -127,10 +127,12 @@ impl Workspace {
             .when_some(note, |this, (note, percent)| {
                 this.child(div().text_xs().text_color(muted).child(note))
                     .child(match percent {
-                        Some(percent) => {
-                            crate::ui::meter(percent as f32 / 100.0, crate::theme::Palette::white())
-                                .into_any_element()
-                        }
+                        Some(percent) => crate::ui::live_meter(
+                            "voice-models-progress",
+                            percent as f32 / 100.0,
+                            crate::theme::Palette::white(),
+                        )
+                        .into_any_element(),
                         None => Progress::new("voice-models-progress")
                             .loading(true)
                             .into_any_element(),

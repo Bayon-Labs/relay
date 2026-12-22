@@ -216,10 +216,12 @@ pub fn render_tools_progress(status: &ToolsStatus, cx: &Context<Workspace>) -> O
                     }),
             )
             .child(match percent {
-                Some(percent) => {
-                    crate::ui::meter(percent as f32 / 100.0, crate::theme::Palette::white())
-                        .into_any_element()
-                }
+                Some(percent) => crate::ui::live_meter(
+                    "tools-progress",
+                    percent as f32 / 100.0,
+                    crate::theme::Palette::white(),
+                )
+                .into_any_element(),
                 None => Progress::new("tools-progress")
                     .loading(true)
                     .into_any_element(),

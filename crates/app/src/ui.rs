@@ -3,12 +3,13 @@
 //! gauges). They only draw; colours and sizes come from [`crate::theme`].
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Div, ElementId, HighlightStyle, Hsla, InteractiveElement as _, InteractiveText,
-    IntoElement, ParentElement as _, PathBuilder, Pixels, SharedString, Stateful, Styled as _,
-    StyledText, UnderlineStyle, canvas, div, pattern_slash, point, prelude::FluentBuilder as _, px,
-    relative,
+    Animation, AnimationExt as _, AnyElement, Div, ElementId, HighlightStyle, Hsla,
+    InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _, PathBuilder, Pixels,
+    SharedString, Stateful, Styled as _, StyledText, UnderlineStyle, canvas, div, pattern_slash,
+    point, prelude::FluentBuilder as _, pulsating_between, px, relative,
 };
 use gpui_component::{h_flex, v_flex};
 
@@ -158,6 +159,26 @@ pub fn meter(fill: f32, color: Hsla) -> Div {
         .w_full()
         .gap(px(2.))
         .child(div().h_full().w(relative(fill.clamp(0., 1.))).bg(color))
+        .child(div().h_full().flex_1().bg(hatched(Palette::dim())))
+}
+
+/// A [`meter`] for work still going: the filled part breathes, so it never
+/// looks stuck between progress reports.
+pub fn live_meter(id: impl Into<ElementId>, fill: f32, color: Hsla) -> Div {
+    let pulse = Animation::new(Duration::from_millis(1600))
+        .repeat()
+        .with_easing(pulsating_between(0.45, 1.0));
+    h_flex()
+        .h(px(10.))
+        .w_full()
+        .gap(px(2.))
+        .child(
+            div()
+                .h_full()
+                .w(relative(fill.clamp(0., 1.)))
+                .bg(color)
+                .with_animation(id, pulse, |this, delta| this.opacity(delta)),
+        )
         .child(div().h_full().flex_1().bg(hatched(Palette::dim())))
 }
 
