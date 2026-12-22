@@ -21,6 +21,7 @@ mod hear;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vidpipe_core::{Transform, TransformError, TransformInput, TransformOutput, TransformProgress};
@@ -42,11 +43,15 @@ const RETAKES: usize = 2;
 const GAP: f64 = 0.05;
 /// One character's lines closer than this are said as one.
 const MERGE_GAP: f64 = 0.5;
+/// Seconds of work per second of speech on an M1, for a guess before any
+/// line is spoken: hearing, speaking, retakes, rewording and the mix.
+const GUESS_WORK_PER_SECOND: f64 = 7.0;
 /// About how much of an actor's own speech their voice is cloned from.
 const CLIP_SECONDS: f64 = 6.0;
 
 const CAST_PROMPT: &str = r#"You cast a Khmer dub. You get a video's spoken lines in order, each with its speaker's pitch in Hz (men are usually under 165, women over; 0 means unclear). Work out who says each line from the dialogue: who answers whom, how people address each other, and the pitch. A name or title said in a line ("Ellie, ...", "..., Mom") is who is being spoken to, so it is never the speaker. Ages or relations a speaker states are their own ("I'm 52" means the speaker is 52). Name characters by what the scene calls them. Use as few characters as the scene needs.
 You may also get "captions": the video's own captions, where ">>" starts a new speaker. Their timing is rough but their words and speaker changes are reliable: use them to tell speakers apart, and to correct any line the speech recognition misheard.
+"count" is how many lines there are: "lines" and "texts" must each have exactly that many entries, even for lines that look like noise.
 Reply with only JSON: {"characters": [{"name": "Mom", "gender": "woman", "age": "middle"}], "lines": ["Mom", ...], "texts": ["I want her home by 10.", ...]}: one character name and one corrected line per input line, in order (unchanged if it was right). gender is "man" or "woman"; age is "young", "middle" or "old"."#;
 
 const TRANSLATE_PROMPT: &str = "You translate the spoken lines of a short video into natural, \
@@ -95,13 +100,22 @@ impl Dub {
             .enumerate()
             .map(|(i, l)| serde_json::json!({"line": i, "text": l.text, "pitch": l.pitch.round()}))
             .collect();
-        let asked = serde_json::json!({"lines": lines, "captions": captions});
-        let reply = self.claude.ask(CAST_PROMPT, &asked.to_string())?;
-        let mut cast = json_object::<Cast>(&reply)
-            .filter(|c| c.lines.len() == heard.lines.len())
-            .ok_or_else(|| {
-                TransformError::new(reply).with_cause("Claude Code's cast couldn't be read.")
-            })?;
+        let count = heard.lines.len();
+        let asked = serde_json::json!({"count": count, "lines": lines, "captions": captions});
+        // A long scene sometimes comes back a line short: ask once more.
+        let mut replies = Vec::new();
+        let mut cast = loop {
+            let reply = self.claude.ask(CAST_PROMPT, &asked.to_string())?;
+            if let Some(cast) = json_object::<Cast>(&reply).filter(|c| c.lines.len() == count) {
+                break cast;
+            }
+            replies.push(reply);
+            if replies.len() == 2 {
+                return Err(TransformError::new(replies.join("\n\n---\n\n")).with_cause(format!(
+                    "Claude Code's cast couldn't be read: it didn't name who says each of the {count} lines."
+                )));
+            }
+        };
         // A missing or blank correction keeps what was heard.
         cast.texts.resize(heard.lines.len(), String::new());
         for (text, line) in cast.texts.iter_mut().zip(&heard.lines) {
@@ -232,14 +246,39 @@ impl Dub {
             voices: job.join("voices"),
         };
         let total = lines.len().max(1);
+        let chars: Vec<usize> = lines.iter().map(|l| l.khmer.chars().count()).collect();
         let mut redo = Vec::new();
         for retake in 0.. {
+            let mut pace = Pace::default();
+            let mut started = Instant::now();
+            let what = if retake == 0 {
+                "Speaking"
+            } else {
+                "Speaking again"
+            };
             let spoken = self
                 .voice
-                .speak(&script, &folders, &redo, &mut |step| {
-                    if let Progress::Spoken { index, .. } = step {
-                        progress(percent(from + (to - from) * (index + 1) / total));
+                .speak(&script, &folders, &redo, &mut |step| match step {
+                    Progress::Loading => progress(report("Loading the voice", from, None)),
+                    Progress::Speaking { index } => {
+                        started = Instant::now();
+                        let left = pace.left(&chars[index..]);
+                        let step = format!("{what} {} of {total}", index + 1);
+                        progress(report(&step, from + (to - from) * index / total, left));
                     }
+                    Progress::Spoken { index, reused } => {
+                        if !reused {
+                            pace.spoke(chars[index], started.elapsed());
+                        }
+                        let left = pace.left(&chars[index + 1..]);
+                        let step = format!("{what} {} of {total}", index + 1);
+                        progress(report(
+                            &step,
+                            from + (to - from) * (index + 1) / total,
+                            left,
+                        ));
+                    }
+                    Progress::MakingVoice(_) => {}
                 })
                 .map_err(|e| TransformError::new(e.details).with_cause(e.cause))?;
             let takes: Vec<Take> = spoken.iter().map(|s| Take::of(s, &folders.out)).collect();
@@ -298,20 +337,24 @@ impl Transform for Dub {
     ) -> Result<TransformOutput, TransformError> {
         let job = self.home.join("jobs").join(&input.video_id);
         std::fs::create_dir_all(&job).map_err(|e| disk(&job, e))?;
-        progress(percent(0));
+        progress(report("Hearing the speech", 0, None));
         let heard = hear::hear(&self.home, &self.ffmpeg, &job, &input.file)?;
         // Nothing to dub, or it's Khmer already.
         if heard.lines.is_empty() || heard.language == "km" {
             return Ok(TransformOutput::default());
         }
-        progress(percent(15));
+        // Before a word is spoken, the pace of a typical Mac.
+        let speech: f64 = heard.lines.iter().map(|l| l.end - l.start).sum();
+        let guess = Some(Duration::from_secs_f64(speech * GUESS_WORK_PER_SECOND));
+        progress(report("Working out who says what", 15, guess));
 
         let cast = self.cast(&job, &heard, &hear::captions(&input.file))?;
         let names = character_names(&cast.lines);
         let slots = slots(&heard.lines);
+        progress(report("Translating", 17, guess));
         let khmer = self.translate(&job, &cast.texts, &slots, &input.instructions)?;
         self.actor_voices(&job, &heard.lines, &cast.texts, &names)?;
-        progress(percent(20));
+        progress(report("Cutting each actor's voice", 19, guess));
 
         let mut lines = merge(&heard.lines, &names, &khmer, &slots);
         let mut takes = self.speak(&job, &lines, progress, (20, 70))?;
@@ -335,6 +378,11 @@ impl Transform for Dub {
                     })
                 })
                 .collect();
+            let step = match long.len() {
+                1 => "Rewording a long line".to_owned(),
+                n => format!("Rewording {n} long lines"),
+            };
+            progress(report(&step, 60 + 10 * round, None));
             let system = with_instructions(REWORD_PROMPT, &input.instructions);
             let shorter =
                 self.ask_lines(&system, &serde_json::to_string(&asked).unwrap_or_default())?;
@@ -344,7 +392,7 @@ impl Transform for Dub {
             let span = (60 + 10 * round, 70 + 10 * round);
             takes = self.speak(&job, &lines, progress, span)?;
         }
-        progress(percent(95));
+        progress(report("Mixing", 95, Some(Duration::from_secs(10))));
 
         let wanted: Vec<f64> = lines.iter().map(|l| l.start).collect();
         let seconds: Vec<f64> = takes.iter().map(Take::seconds).collect();
@@ -611,9 +659,36 @@ fn dubbed_name(video: &Path) -> PathBuf {
     video.with_file_name(format!("{stem}.km.mp4"))
 }
 
-fn percent(value: usize) -> TransformProgress {
+fn report(step: &str, percent: usize, remaining: Option<Duration>) -> TransformProgress {
     TransformProgress {
-        percent: Some(value.min(100) as u8),
+        step: Some(step.to_owned()),
+        percent: Some(percent.min(100) as u8),
+        remaining,
+    }
+}
+
+/// How fast this Mac speaks, measured on the lines spoken so far, to say
+/// how long the rest will take.
+#[derive(Default)]
+struct Pace {
+    chars: usize,
+    took: Duration,
+}
+
+impl Pace {
+    fn spoke(&mut self, chars: usize, took: Duration) {
+        self.chars += chars;
+        self.took += took;
+    }
+
+    /// About how long `rest` takes to speak, and the mix after it; `None`
+    /// until a line has been timed. Lines already spoken take no time, but
+    /// there's no telling which those are ahead of time.
+    fn left(&self, rest: &[usize]) -> Option<Duration> {
+        (self.chars > 0).then(|| {
+            let per_char = self.took.as_secs_f64() / self.chars as f64;
+            Duration::from_secs_f64(per_char * rest.iter().sum::<usize>() as f64 + 10.0)
+        })
     }
 }
 
@@ -753,6 +828,16 @@ mod tests {
             "{take:?}"
         );
         assert!(!take.bad, "0.5 s voiced suits 10 characters");
+    }
+
+    #[test]
+    fn what_is_left_is_timed_at_the_pace_so_far() {
+        let mut pace = Pace::default();
+        assert_eq!(pace.left(&[30]), None, "nothing timed yet");
+        pace.spoke(20, Duration::from_secs(10));
+        // Half a second a character, and 10 s for the mix.
+        assert_eq!(pace.left(&[30, 10]), Some(Duration::from_secs(30)));
+        assert_eq!(pace.left(&[]), Some(Duration::from_secs(10)));
     }
 
     #[test]

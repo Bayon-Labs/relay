@@ -337,6 +337,58 @@ fn transforms_run_in_order_between_fetch_and_review() {
 }
 
 #[test]
+fn a_running_transform_shows_its_step_and_progress_until_it_is_done() {
+    let store = InMemoryStore::default();
+    let mut pipeline = open(&store).with_transforms(["Dub"]);
+    let mut fetcher = FakeFetcher::default();
+    fetcher.succeed(FIRST, FakeFetcher::video("111", "hello"));
+    paste(&mut pipeline, FIRST);
+    let ready = tools_ready(&mut pipeline);
+    // Only the fetch; the Dub is run here, a report at a time.
+    let fetch = ready
+        .iter()
+        .find_map(|e| match e {
+            Event::FetchRequested(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    run_fetch(&mut fetcher, &fetch, &mut |r| {
+        events.extend(pipeline.execute(Command::RecordFetch(r)))
+    });
+    let request = events
+        .iter()
+        .find_map(|e| match e {
+            Event::TransformRequested(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut reports = Vec::new();
+    run_transform(&mut FakeTransform::new("Dub"), &request, &mut |r| {
+        reports.push(r)
+    });
+    let done = reports.pop().unwrap();
+    for report in reports {
+        let events = pipeline.execute(Command::RecordTransform(report));
+        assert!(events.contains(&Event::JobChanged(request.job)));
+    }
+    let progress = pipeline.read_model().queue[0]
+        .transform_progress
+        .clone()
+        .unwrap();
+    assert_eq!(
+        (progress.step.as_deref(), progress.percent),
+        (Some("Halfway"), Some(50))
+    );
+
+    pipeline.execute(Command::RecordTransform(done));
+    let job = &pipeline.read_model().queue[0];
+    assert_eq!(job.stage, Stage::Review);
+    assert_eq!(job.transform_progress, None, "gone once it's done");
+}
+
+#[test]
 fn a_job_waits_at_a_transform_until_it_is_ready() {
     let store = InMemoryStore::default();
     let mut pipeline = open(&store).with_transforms(["Dub", "Translate"]);

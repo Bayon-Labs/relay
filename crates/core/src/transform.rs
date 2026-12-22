@@ -35,10 +35,14 @@ pub struct TransformOutput {
     pub description: Option<String>,
 }
 
-/// How far a Transform has got, as a whole percentage when it can tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How far a Transform has got: the step it's on, such as "Speaking 3 of
+/// 9", and a whole percentage of all of it, each when it can tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransformProgress {
+    pub step: Option<String>,
     pub percent: Option<u8>,
+    /// About how long until it's done.
+    pub remaining: Option<std::time::Duration>,
 }
 
 /// A Transform failure, carrying the raw error for "Show details".

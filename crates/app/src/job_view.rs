@@ -20,7 +20,8 @@ use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _,
 use vidpipe_core::{
     Command, DisplayStatus, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus,
     PageAvailability, PostType, PublishRequest, Publisher, ReadModel, ScheduleWindow, Stage,
-    Transform, TransformRequest, VideoRef, run_fetch, run_publish, run_transform,
+    Transform, TransformProgress, TransformRequest, VideoRef, run_fetch, run_publish,
+    run_transform,
 };
 
 use vidpipe_fetcher_ytdlp::fetch::FetchStopper;
@@ -174,11 +175,18 @@ impl JobWorker {
     }
 }
 
+/// The Transforms' names, in pipeline order; set once at launch.
+pub static TRANSFORM_NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 /// "Fetch · Downloading" and the like, for the Job's row, as of `now`.
 pub fn stage_and_status(job: &Job, now: SystemTime) -> String {
     let stage = match job.stage {
         Stage::Fetch => "Fetch".to_owned(),
-        Stage::Transform(index) => format!("Transform {}", index + 1),
+        Stage::Transform(index) => TRANSFORM_NAMES
+            .get()
+            .and_then(|names| names.get(index))
+            .cloned()
+            .unwrap_or_else(|| format!("Transform {}", index + 1)),
         Stage::Review => "Review".to_owned(),
         Stage::Publish => "Publish".to_owned(),
     };
@@ -195,6 +203,10 @@ pub fn stage_and_status(job: &Job, now: SystemTime) -> String {
                 Some(upload) => format!("Uploading {}%", upload.percent()),
                 None => "Starting".to_owned(),
             },
+            Stage::Transform(_) => match &job.transform_progress {
+                Some(p) => transform_status(p, now),
+                None => "Running".to_owned(),
+            },
             _ => "Running".to_owned(),
         },
         DisplayStatus::ReadyForReview => "Ready for review".to_owned(),
@@ -204,6 +216,36 @@ pub fn stage_and_status(job: &Job, now: SystemTime) -> String {
         DisplayStatus::Cancelled => "Cancelled".to_owned(),
     };
     format!("{stage} · {status}")
+}
+
+/// "Speaking 3 of 9 · 45% · about 4 min left, done around 20:51".
+fn transform_status(progress: &TransformProgress, now: SystemTime) -> String {
+    let mut parts = vec![
+        progress
+            .step
+            .clone()
+            .unwrap_or_else(|| "Running".to_owned()),
+    ];
+    if let Some(percent) = progress.percent {
+        parts.push(format!("{percent}%"));
+    }
+    if let Some(left) = progress.remaining {
+        let minutes = left.as_secs().div_ceil(60);
+        let left_text = if left.as_secs() < 60 {
+            "under a minute left".to_owned()
+        } else {
+            format!("about {minutes} min left")
+        };
+        let done = jiff::Timestamp::try_from(now + left)
+            .map(|t| {
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        parts.push(format!("{left_text}, done around {done}"));
+    }
+    parts.join(" · ")
 }
 
 /// A short name for the Job's video.
@@ -219,6 +261,7 @@ pub fn render_job_progress(job: &Job, now: SystemTime, cx: &Context<Workspace>) 
     let download = job.download.unwrap_or_default();
     let percent = match job.stage {
         Stage::Publish => job.upload.map(|u| u.percent()),
+        Stage::Transform(_) => job.transform_progress.as_ref().and_then(|p| p.percent),
         _ => download.percent(),
     };
     let mut label = match job.stage {
@@ -226,7 +269,8 @@ pub fn render_job_progress(job: &Job, now: SystemTime, cx: &Context<Workspace>) 
         Stage::Publish => format!("Publishing {}", video_label(job)),
         _ => format!("{} — {}", video_label(job), stage_and_status(job, now)),
     };
-    if let Some(percent) = percent {
+    // The Transform's status already has it.
+    if let Some(percent) = percent.filter(|_| !matches!(job.stage, Stage::Transform(_))) {
         label.push_str(&format!(" · {percent}%"));
     }
     if let Some(speed) = download.bytes_per_second {

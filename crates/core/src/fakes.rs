@@ -94,6 +94,7 @@ impl Store for InMemoryStore {
         };
         *saved = Job {
             download: None,
+            transform_progress: None,
             upload: None,
             reel_limit_reached: false,
             ..job.clone()
@@ -872,7 +873,11 @@ impl Transform for FakeTransform {
         input: &TransformInput,
         progress: &mut dyn FnMut(TransformProgress),
     ) -> Result<TransformOutput, TransformError> {
-        progress(TransformProgress { percent: Some(50) });
+        progress(TransformProgress {
+            step: Some("Halfway".into()),
+            percent: Some(50),
+            remaining: Some(std::time::Duration::from_secs(60)),
+        });
         if let Some(details) = self.error.lock().unwrap().clone() {
             return Err(TransformError::new(details));
         }

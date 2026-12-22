@@ -52,6 +52,7 @@ fn main() {
                 Box::new(Hashtags(claude.clone())),
             ];
             let names: Vec<String> = transforms.iter().map(|t| t.name().to_owned()).collect();
+            let _ = job_view::TRANSFORM_NAMES.set(names.clone());
             let pipeline = open_pipeline().map(|p| {
                 p.with_transforms(names)
                     .with_library(DiskLibrary::new(), library_dir())

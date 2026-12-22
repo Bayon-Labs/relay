@@ -797,6 +797,7 @@ impl<S: Store> Pipeline<S> {
         job.status = JobStatus::Running;
         job.failure = None;
         job.download = None;
+        job.transform_progress = None;
         job.retry_at = None;
         let mut events = vec![Event::JobChanged(id)];
         events.extend(self.save(index));
@@ -835,6 +836,7 @@ impl<S: Store> Pipeline<S> {
                 .map_or(Stage::Review, Stage::Transform);
         }
         job.download = None;
+        job.transform_progress = None;
         job.status = if job.stage == Stage::Review {
             JobStatus::ReadyForReview
         } else {
@@ -892,6 +894,7 @@ impl<S: Store> Pipeline<S> {
         let job = &mut self.model.queue[index];
         job.status = JobStatus::Failed;
         job.download = None;
+        job.transform_progress = None;
         job.failure = Some(failure.clone());
         if matches!(job.uploaded, Some(Uploaded::PageVideo { .. })) {
             // Not posted (or left to the Owner): a retry uploads it again. A
@@ -980,7 +983,10 @@ impl<S: Store> Pipeline<S> {
             return Vec::new();
         }
         match report.step {
-            TransformStep::Progress(_) => Vec::new(),
+            TransformStep::Progress(progress) => {
+                self.model.queue[index].transform_progress = Some(progress);
+                vec![Event::JobChanged(report.job)]
+            }
             TransformStep::Done(output) => {
                 if let Some(info) = &mut self.model.queue[index].info {
                     if let Some(file) = output.file {
@@ -1015,6 +1021,7 @@ impl<S: Store> Pipeline<S> {
         let job = &mut self.model.queue[index];
         job.status = JobStatus::Waiting;
         job.download = None;
+        job.transform_progress = None;
         job.failure = Some(failure.clone());
         let id = job.id;
         let mut events = vec![Event::JobChanged(id)];
@@ -1589,6 +1596,7 @@ impl<S: Store> Pipeline<S> {
         }
         job.failure = None;
         job.download = None;
+        job.transform_progress = None;
         job.upload = None;
         job.retry_at = None;
         self.started.remove(&id);

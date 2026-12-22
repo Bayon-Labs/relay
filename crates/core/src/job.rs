@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::fetch::FetchProgress;
 use crate::reel::{PostPlan, plan_post};
+use crate::transform::TransformProgress;
 use crate::{Failure, PageId, PublishedPost, UploadProgress, Uploaded};
 
 /// Identifies a [`Job`] for its whole life.
@@ -154,6 +155,8 @@ pub struct Job {
     pub failure: Option<Failure>,
     /// Download progress while Fetch is running. Never saved.
     pub download: Option<FetchProgress>,
+    /// The running Transform's progress. Never saved.
+    pub transform_progress: Option<TransformProgress>,
     /// The Page the Owner chose at Review; `None` means the Default Page.
     pub page: Option<PageId>,
     /// Upload progress while publishing. Never saved.
@@ -186,6 +189,7 @@ impl Job {
             info: None,
             failure: None,
             download: None,
+            transform_progress: None,
             page: None,
             upload: None,
             publish_at: None,
