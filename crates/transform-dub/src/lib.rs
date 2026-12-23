@@ -43,6 +43,11 @@ const RETAKES: usize = 2;
 const GAP: f64 = 0.05;
 /// One character's lines closer than this are said as one.
 const MERGE_GAP: f64 = 0.5;
+/// How long lines said as one may get, in seconds, so the voice stays steady
+/// and in time with the picture: once a sentence has ended, and before that,
+/// where a cut would be heard.
+const MERGE_MOST: f64 = 10.0;
+const MERGE_MOST_MID_SENTENCE: f64 = 15.0;
 /// Seconds of work per second of speech on an M1, for a guess before any
 /// line is spoken: hearing, speaking, retakes, rewording and the mix.
 const GUESS_WORK_PER_SECOND: f64 = 7.0;
@@ -57,9 +62,10 @@ Reply with only JSON: {"characters": [{"name": "Mom", "gender": "woman", "age": 
 const TRANSLATE_PROMPT: &str = "You translate the spoken lines of a short video into natural, \
     casual spoken Khmer for a Khmer dub. Each line has \"seconds\", the time it may take, and \
     \"syllables\", the most Khmer syllables that fit in it. Stay within the syllables: keep the \
-    meaning and tone, drop filler. Write numbers as Khmer words. Use the words and order a Khmer \
-    speaker would say out loud, such as ថ្ងៃ before a day. Reply with only a JSON array of \
-    strings, one Khmer line per input line, in order.";
+    meaning and tone, drop filler. Write numbers as Khmer words, and everything else, names too, \
+    in Khmer letters. Use the words and order a Khmer speaker would say out loud, such as ថ្ងៃ \
+    before a day. Reply with only a JSON array of strings, one Khmer line per input line, in \
+    order.";
 
 const REWORD_PROMPT: &str = "You shorten lines of a Khmer dub that take too long to say. Each \
     has \"khmer\", the line, and \"syllables\", the most it may have. Reword each to fit: keep \
@@ -140,6 +146,7 @@ impl Dub {
         if let Some(kept) = read_json::<Translation>(&path)
             && kept.instructions == instructions
             && kept.texts == texts
+            && kept.lines.iter().all(|l| sayable(l))
         {
             return Ok(kept.lines);
         }
@@ -155,7 +162,12 @@ impl Dub {
             })
             .collect();
         let system = with_instructions(TRANSLATE_PROMPT, instructions);
-        let lines = self.ask_lines(&system, &serde_json::to_string(&asked).unwrap_or_default())?;
+        let asked = serde_json::to_string(&asked).unwrap_or_default();
+        let mut lines = self.ask_lines(&system, &asked)?;
+        // Sometimes a line is missing, or has a slip like "ស៊univ": ask once more.
+        if lines.len() != texts.len() || !lines.iter().all(|l| sayable(l)) {
+            lines = self.ask_lines(&system, &asked)?;
+        }
         if lines.len() != texts.len() {
             return Err(TransformError::new(lines.join("\n")).with_cause(format!(
                 "Claude Code translated {} lines instead of {}.",
@@ -388,6 +400,7 @@ impl Dub {
         for take in takes {
             command.arg("-i").arg(&take.file);
         }
+        command.arg("-i").arg(job.join("voice.wav"));
         command
             .args(["-filter_complex", &mix_filter(takes, starts)])
             .args([
@@ -445,7 +458,7 @@ impl Transform for Dub {
         self.actor_voices(&job, &heard.lines, &cast.texts, &names)?;
         progress(report("Cutting each actor's voice", 19, guess));
 
-        let mut lines = merge(&heard.lines, &names, &khmer, &slots);
+        let mut lines = merge(&heard.lines, &names, &cast.texts, &khmer, &slots);
         let mut takes = self.speak(&job, &lines, progress, (20, 70), "Speaking")?;
         for round in 1..=REWORDS {
             let seconds: Vec<f64> = takes.iter().map(Take::seconds).collect();
@@ -576,13 +589,25 @@ fn slots(lines: &[HeardLine]) -> Vec<f64> {
 }
 
 /// One character's lines that follow each other closely become one, said in
-/// one breath: two takes back to back sound cut up.
-fn merge(heard: &[HeardLine], names: &[String], khmer: &[String], slots: &[f64]) -> Vec<DubLine> {
+/// one breath: two takes back to back sound cut up. A long speech is split
+/// where a sentence ends.
+fn merge(
+    heard: &[HeardLine],
+    names: &[String],
+    texts: &[String],
+    khmer: &[String],
+    slots: &[f64],
+) -> Vec<DubLine> {
     let mut merged: Vec<DubLine> = Vec::new();
     for (i, line) in heard.iter().enumerate() {
+        let most = match i.checked_sub(1) {
+            Some(before) if !ends_sentence(&texts[before]) => MERGE_MOST_MID_SENTENCE,
+            _ => MERGE_MOST,
+        };
         if let Some(last) = merged.last_mut()
             && last.character == names[i]
             && line.start - last.end < MERGE_GAP
+            && line.end - last.start <= most
         {
             last.slot = line.start + slots[i] - last.start;
             last.end = line.end;
@@ -598,6 +623,16 @@ fn merge(heard: &[HeardLine], names: &[String], khmer: &[String], slots: &[f64])
         });
     }
     merged
+}
+
+fn ends_sentence(text: &str) -> bool {
+    text.trim_end_matches(|c: char| c.is_whitespace() || "\"'”’)」』".contains(c))
+        .ends_with(['.', '?', '!', '…', '。', '？', '！', '។'])
+}
+
+/// Whether the voice can say a Khmer line: it garbles Latin letters.
+fn sayable(khmer: &str) -> bool {
+    !khmer.contains(|c: char| c.is_ascii_alphabetic())
 }
 
 /// The cast's names as script names, which may only hold letters, digits,
@@ -727,7 +762,10 @@ fn script(lines: &[DubLine]) -> String {
 /// Mixes input 1 (the background) with inputs 2.. (the takes). Each take is
 /// cut to its speech, brought to one loudness, so no voice is buried, and
 /// delayed to its start; the background is lowered, and lowered more under
-/// speech.
+/// speech. The last input, the original voice, lowers it too but is never
+/// heard: a trace of it is left in the background, which would show where the
+/// Khmer ends early. What lowers it is padded, or the background would end
+/// with the last line.
 fn mix_filter(takes: &[Take], starts: &[f64]) -> String {
     let mut filter = String::new();
     let mut labels = String::new();
@@ -744,10 +782,12 @@ fn mix_filter(takes: &[Take], starts: &[f64]) -> String {
     }
     filter.push_str(&format!(
         "{labels}amix=inputs={}:normalize=0:duration=longest,asplit=2[v1][v2];\
+         [v1][{}:a]amix=inputs=2:normalize=0:duration=longest,apad[key];\
          [1:a]volume=0.45[bg];\
-         [bg][v1]sidechaincompress=threshold=0.02:ratio=6:attack=15:release=350[duck];\
+         [bg][key]sidechaincompress=threshold=0.02:ratio=6:attack=15:release=350[duck];\
          [duck][v2]amix=inputs=2:normalize=0:duration=first[out]",
-        takes.len()
+        takes.len(),
+        takes.len() + 2
     ));
     filter
 }
@@ -861,13 +901,48 @@ mod tests {
         ];
         let names = strings(["mom", "mom", "ellie", "ellie"]);
         let khmer = strings(["ក", "ខ", "គ", "ឃ"]);
-        let merged = merge(&heard, &names, &khmer, &slots(&heard));
+        let texts = strings(["Hey.", "You.", "What?", "Oh."]);
+        let merged = merge(&heard, &names, &texts, &khmer, &slots(&heard));
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].khmer, "ក ខ");
         // Until just before Ellie starts.
         assert!((merged[0].slot - 2.0).abs() < 1e-9);
         // Ellie's two are 2 s apart: kept apart.
         assert_eq!(merged[1].khmer, "គ");
+    }
+
+    /// A narrator who never stops, as in a recipe: one 34 s line was cut off
+    /// after 5 s and drifted from the picture.
+    #[test]
+    fn a_long_speech_is_split_where_sentences_end() {
+        let heard = [
+            line(0.1, 6.4),
+            line(6.6, 12.9),
+            line(13.2, 18.6),
+            line(18.8, 25.5),
+            line(25.6, 31.4),
+            line(31.4, 33.3),
+        ];
+        let texts = strings([
+            "Water from Mississippi River.",
+            "Light and dark soy sauce,",
+            "ground pepper. Let it sit for half an hour.",
+            "Cook for 50 minutes in grandma's",
+            "rice cooker. Done and",
+            "dusted. Out of this world.\"",
+        ]);
+        let names = vec!["narrator".to_owned(); 6];
+        let khmer = strings(["១", "២", "៣", "៤", "៥", "៦"]);
+        let merged = merge(&heard, &names, &texts, &khmer, &slots(&heard));
+        let said: Vec<&str> = merged.iter().map(|l| l.khmer.as_str()).collect();
+        assert_eq!(said, ["១", "២ ៣", "៤ ៥ ៦"]);
+        assert!(ends_sentence(&texts[5]), "a closing quote may follow");
+    }
+
+    #[test]
+    fn a_line_with_latin_letters_cant_be_said() {
+        assert!(!sayable("ល្ងសរ ទឹកស៊univមាន់ដែលសល់។"));
+        assert!(sayable("ចំអិន ៥០ នាទី 50។"));
     }
 
     #[test]
@@ -991,7 +1066,10 @@ mod tests {
         );
         assert!(filter.contains("adelay=500:all=1[l0];[3:a]"));
         assert!(filter.contains("adelay=2000:all=1[l1];[l0][l1]amix=inputs=2"));
-        assert!(filter.contains("[bg][v1]sidechaincompress"));
+        // The original voice lowers the background too; padded, so the
+        // background goes on after the last line.
+        assert!(filter.contains("[v1][4:a]amix=inputs=2:normalize=0:duration=longest,apad[key]"));
+        assert!(filter.contains("[bg][key]sidechaincompress"));
         assert!(filter.ends_with("[duck][v2]amix=inputs=2:normalize=0:duration=first[out]"));
     }
 

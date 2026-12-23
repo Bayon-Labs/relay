@@ -16,6 +16,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -86,6 +87,13 @@ int main(int argc, char** argv) {
             // crash, and it counts tokens, so it takes good Khmer for too short.
             // The Dub checks takes itself.
             request.retry_badcase = false;
+            // VoxCPM stops a take after 10 s on the CPU, sooner for a long line,
+            // which cuts it off. Let a line run as long as its words could need
+            // (Khmer is said at 8 characters a second or more, a step is
+            // 0.16 s), so one that rambles still stops.
+            const auto chars = std::count_if(request.text.begin(), request.text.end(),
+                                             [](unsigned char c) { return (c & 0xC0) != 0x80; });
+            request.max_decode_steps = std::max(64, static_cast<int>((chars / 8.0 + 2.0) / 0.16));
             if (job.contains("clip") && !job["clip"].is_null()) {
                 const std::string clip = job["clip"];
                 const std::string transcript = job.value("transcript", "");
