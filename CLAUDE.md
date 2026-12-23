@@ -34,6 +34,10 @@ crates/
   engine-claude/  vidpipe-engine-claude: Claude Code (`claude -p`) as a CLI Agent Engine:
                  the Translate and Hashtags Transforms, and the Owner's usage limits.
                  Contract tests run a fake `claude` printing recorded stream-json.
+  engine-voxpocket/  vidpipe-engine-voxpocket: VoxPocket as a Local Model Engine: speaks a
+                 Khmer script, one WAV per line, through a background Python process.
+                 Not wired into the app yet; `khmer-voice` runs it from the terminal.
+                 Contract tests run a fake `python`.
   app/           vidpipe-app: thin GPUI app (binary `vidpipe`). Renders the read model,
                  sends commands. No domain logic.
 ```
@@ -50,6 +54,7 @@ Later adapters go in sibling crates named after their port: `crates/fetcher-ytdl
   `cargo test -p vidpipe-fetcher-ytdlp --test real_fetch -- --ignored`
 - Lint: `cargo clippy --workspace --all-targets` and `cargo fmt --all`
 - Run the app (macOS): `cargo run -p vidpipe-app`
+- Speak a Khmer script: `make voice-setup` once (about 5 GB), then `make voice SCRIPT=scene.txt`
 
 Tests drive the core's public API against fakes; adapters get contract tests
 (`crates/store-sqlite/tests/`, `crates/publisher-facebook/tests/` against a local
