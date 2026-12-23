@@ -1,8 +1,0 @@
-# A short scene. Each character's voice is made once, then used on all their lines.
-@dara = A young man, deep and calm voice
-@sophy = A young woman, clear and bright voice
-
-dara (angry and upset tone): ហេតុអ្វីបានជាអ្នកកុហកខ្ញុំ? ខ្ញុំធ្លាប់ទុកចិត្តអ្នកណាស់!
-sophy (sad, low and slow tone): សូមកុំចោលខ្ញុំអី ខ្ញុំគ្មាននរណាទៀតទេ។
-dara (whispering quietly): ស្ងាត់មាត់! មានគេកំពុងតាមយើង។
-sophy (happy, smiling tone): ទីបំផុតអ្នកមកវិញហើយ! ខ្ញុំនឹកអ្នកខ្លាំងណាស់។
