@@ -82,10 +82,10 @@ int main(int argc, char** argv) {
             const json job = json::parse(line);
             SynthesisRequest request;
             request.text = job.at("text").get<std::string>();
-            // VoxCPM's own check: a take far too long or too short for its
-            // words is spoken again, up to 3 tries, before it comes back.
-            request.retry_badcase = true;
-            request.retry_badcase_max_times = 3;
+            // VoxCPM's own retry stays off. It reuses freed graphs, which can
+            // crash, and it counts tokens, so it takes good Khmer for too short.
+            // The Dub checks takes itself.
+            request.retry_badcase = false;
             if (job.contains("clip") && !job["clip"].is_null()) {
                 const std::string clip = job["clip"];
                 const std::string transcript = job.value("transcript", "");

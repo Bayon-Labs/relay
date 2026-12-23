@@ -266,7 +266,14 @@ fn a_crash_keeps_what_was_printed() {
     let setup = Setup::running("echo 'Segmentation fault' >&2; exit 139");
     let error = setup.try_speak(SCENE, &[]).unwrap_err();
     assert!(error.cause.contains("stopped unexpectedly"));
+    assert!(!error.cause.contains("memory"));
     assert!(error.details.contains("Segmentation fault"), "{error:?}");
+}
+
+#[test]
+fn being_killed_by_macos_is_put_down_to_memory() {
+    let setup = Setup::running("kill -9 $$");
+    assert!(setup.cause().contains("out of memory"));
 }
 
 #[test]

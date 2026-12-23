@@ -105,11 +105,18 @@ impl Worker {
                 });
             }
             Err(RecvTimeoutError::Disconnected) => {
+                let details = self.stop();
+                // macOS kills with signal 9 when memory runs out. Anything
+                // else is a crash, which closing apps won't help.
+                let cause = if details.starts_with("signal: 9") {
+                    "VoxPocket was stopped by macOS. The Mac may have run out of memory: \
+                     close other apps and try again."
+                } else {
+                    "VoxPocket stopped unexpectedly. Try again."
+                };
                 return Err(EngineError {
-                    cause: "VoxPocket stopped unexpectedly. The Mac may have run out of memory: \
-                            close other apps and try again."
-                        .into(),
-                    details: self.stop(),
+                    cause: cause.into(),
+                    details,
                 });
             }
         };
