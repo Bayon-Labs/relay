@@ -4,6 +4,7 @@
 #
 #   voxpocket-worker                        speaks Khmer (VoxCPM.cpp + worker.cpp)
 #   whisper-cli                             hears the speech (whisper.cpp)
+#   silero-vad.bin                          tells speech from silence, for Whisper
 #   sherpa-onnx-offline-source-separation   splits speech from music (sherpa-onnx),
 #   libonnxruntime.*.dylib                  with the library it needs
 #
@@ -40,30 +41,45 @@ built() { [[ -x $bin/$1 && $(cat "$bin/$1.pin" 2>/dev/null) == "$2" ]]; }
 # Every Apple Silicon Mac, not only this one; no GPU, which can stall the screen.
 portable=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_METAL=OFF -DBUILD_SHARED_LIBS=OFF)
 
-pin="$VOXCPM $(shasum -a 256 native/worker.cpp | cut -c1-16)"
+pin="$VOXCPM $(cat native/worker.cpp native/voxcpm.patch | shasum -a 256 | cut -c1-16)"
 if ! built voxpocket-worker "$pin"; then
   checkout voxcpm https://github.com/bluryar/VoxCPM.cpp "$VOXCPM"
   src=$out/src/voxcpm
+  git -C "$src" checkout --quiet src
+  git -C "$src" apply "$PWD/native/voxcpm.patch"
   cp native/worker.cpp "$src/examples/voxpocket_worker.cpp"
   grep -q voxpocket-worker "$src/examples/CMakeLists.txt" || cat >>"$src/examples/CMakeLists.txt" <<'EOF'
 add_executable(voxpocket-worker voxpocket_worker.cpp)
 target_link_libraries(voxpocket-worker PRIVATE voxcpm)
 EOF
-  cmake -S "$src" -B "$src/build" "${portable[@]}" -DVOXCPM_NATIVE=OFF -DVOXCPM_BUILD_TESTS=OFF \
+  cmake -S "$src" -B "$src/build" "${portable[@]}" -DGGML_LLAMAFILE=ON -DVOXCPM_NATIVE=OFF -DVOXCPM_BUILD_TESTS=OFF \
     -DVOXCPM_BUILD_BENCHMARK=OFF -DVOXCPM_ENABLE_MP3=OFF -DVOXCPM_ENABLE_OPUS=OFF >/dev/null
   cmake --build "$src/build" --target voxpocket-worker -j >/dev/null
   cp "$src/build/examples/voxpocket-worker" "$bin/"
   echo "$pin" >"$bin/voxpocket-worker.pin"
 fi
 
-if ! built whisper-cli "$WHISPER"; then
+pin="$WHISPER, exact word times"
+if ! built whisper-cli "$pin"; then
   checkout whisper https://github.com/ggml-org/whisper.cpp "$WHISPER"
   src=$out/src/whisper
+  # With silence skipped, whisper-cli writes when each word was said on the
+  # shortened clock, and only guesses it. Write the exact time (-dtw), on the
+  # video's clock.
+  git -C "$src" checkout --quiet src/whisper.cpp examples/cli/cli.cpp
+  sed -i '' -E 's/const int64_t t0 = (state->result_all\[i_segment\]\.tokens\[i_token\])\.t0;/const auto \& tok = \1; const int64_t t0 = tok.t_dtw > -1 ? tok.t_dtw : tok.t0;/' \
+    "$src/src/whisper.cpp"
+  sed -i '' -E 's/auto (tok|tok_next) = whisper_full_get_token_data\(ctx, i, j\);/& \1.t0 = whisper_full_get_token_t0(ctx, i, j); \1.t1 = whisper_full_get_token_t1(ctx, i, j);/' \
+    "$src/examples/cli/cli.cpp"
+  [[ $(grep -c 'tok.t_dtw > -1' "$src/src/whisper.cpp") == 1 ]]
+  [[ $(grep -c 'whisper_full_get_token_t0(ctx, i, j)' "$src/examples/cli/cli.cpp") == 2 ]]
   # Whisper is light enough for the CPU; Accelerate makes it quick.
   cmake -S "$src" -B "$src/build" "${portable[@]}" -DWHISPER_BUILD_TESTS=OFF -DWHISPER_SDL2=OFF >/dev/null
   cmake --build "$src/build" --target whisper-cli -j >/dev/null
   cp "$src/build/bin/whisper-cli" "$bin/"
-  echo "$WHISPER" >"$bin/whisper-cli.pin"
+  # Whisper's own copy of the detector, which its tests use.
+  cp "$src/models/for-tests-silero-v6.2.0-ggml.bin" "$bin/silero-vad.bin"
+  echo "$pin" >"$bin/whisper-cli.pin"
 fi
 
 if ! built sherpa-onnx-offline-source-separation "$SHERPA"; then

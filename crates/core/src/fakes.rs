@@ -9,7 +9,7 @@ use crate::{
     Clock, Download, FacebookAccount, FacebookApp, FacebookRecord, FetchError, FetchErrorKind,
     FetchProgress, FetchedVideo, Fetcher, HistoryEntry, InstalledTool, Job, LibraryError,
     LibraryFiles, LibrarySettings, ListedPage, LoginRequest, PageId, PageToken, PostedVideo,
-    Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError, Store,
+    Publisher, PublisherError, PublisherErrorKind, SecretKey, Secrets, SecretsError, Stop, Store,
     StoreError, Tool, ToolsError, ToolsErrorKind, ToolsManager, Transform, TransformError,
     TransformInput, TransformOutput, TransformProgress, UploadProgress, UploadSession, UserToken,
     VideoUploader,
@@ -871,6 +871,7 @@ impl Transform for FakeTransform {
     fn run(
         &mut self,
         input: &TransformInput,
+        _stop: &Stop,
         progress: &mut dyn FnMut(TransformProgress),
     ) -> Result<TransformOutput, TransformError> {
         progress(TransformProgress {

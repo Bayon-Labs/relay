@@ -11,8 +11,13 @@
 //! [`TransformReport`] back with [`crate::Command::RecordTransform`].
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::{JobId, Language};
+
+/// Turned true when a Transform's Job is cancelled. Clones share it.
+pub type Stop = Arc<AtomicBool>;
 
 /// What a Transform works on: the Job's video and Description as they stand
 /// after Fetch and any earlier Transforms.
@@ -76,10 +81,12 @@ pub trait Transform: Send {
     /// Deletes anything it keeps for `video_id`, whose Job was removed.
     /// Runs on a background task.
     fn forget(&mut self, _video_id: &str) {}
-    /// Does the work. Blocks until done; runs on a background task.
+    /// Does the work. Blocks until done, or soon after `stop` turns true, when
+    /// what it returns is ignored; runs on a background task.
     fn run(
         &mut self,
         input: &TransformInput,
+        stop: &Stop,
         progress: &mut dyn FnMut(TransformProgress),
     ) -> Result<TransformOutput, TransformError>;
 }
@@ -111,10 +118,11 @@ pub enum TransformStep {
 pub fn run_transform(
     transform: &mut dyn Transform,
     request: &TransformRequest,
+    stop: &Stop,
     report: &mut dyn FnMut(TransformReport),
 ) {
     let (job, index) = (request.job, request.index);
-    let result = transform.run(&request.input, &mut |progress| {
+    let result = transform.run(&request.input, stop, &mut |progress| {
         report(TransformReport {
             job,
             index,

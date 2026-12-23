@@ -72,6 +72,6 @@ pub use tools::{
     ToolsErrorKind, ToolsManager, ToolsReport, ToolsRun, ToolsStatus, run_tools,
 };
 pub use transform::{
-    Transform, TransformError, TransformInput, TransformOutput, TransformProgress, TransformReport,
-    TransformRequest, TransformStep, run_transform,
+    Stop, Transform, TransformError, TransformInput, TransformOutput, TransformProgress,
+    TransformReport, TransformRequest, TransformStep, run_transform,
 };

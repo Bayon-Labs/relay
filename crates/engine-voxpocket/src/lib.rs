@@ -28,12 +28,14 @@ mod worker;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 pub use install::{INSTALL_BYTES, InstallProgress, MODELS, Model, install, installed};
-pub use script::{Character, Line, Script, ScriptError, Warning};
+pub use script::{Character, Clip, Line, Script, ScriptError, Warning};
 use worker::{Job, Worker};
 
 /// How long loading the model, or one line, may take. A slow Mac needs a few
@@ -106,18 +108,20 @@ pub fn home() -> PathBuf {
     )
 }
 
-/// A native tool from `native/build.sh`: beside the running binary in
-/// Relay.app, or in `target/native/bin` when run with cargo.
+/// A native tool from `native/build.sh`, or the data one needs: in Relay.app,
+/// beside the running binary or in `Resources`; in `target/native/bin` when run
+/// with cargo.
 pub fn native(name: &str) -> PathBuf {
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(name)));
-    match beside {
-        Some(path) if path.is_file() => path,
-        _ => Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/native/bin")
-            .join(name),
-    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    ["", "../Resources"]
+        .iter()
+        .filter_map(|folder| Some(exe.parent()?.join(folder).join(name)))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/native/bin")
+                .join(name)
+        })
 }
 
 /// Runs VoxPocket.
@@ -126,6 +130,7 @@ pub struct VoxPocket {
     pub(crate) worker: PathBuf,
     pub(crate) model: PathBuf,
     pub(crate) timeout: Duration,
+    pub(crate) stop: Arc<AtomicBool>,
 }
 
 impl VoxPocket {
@@ -139,7 +144,14 @@ impl VoxPocket {
             worker: worker.into(),
             model: model.into(),
             timeout: TIMEOUT,
+            stop: Arc::default(),
         }
+    }
+
+    /// Gives up speaking once `stop` turns true.
+    pub fn with_stop(mut self, stop: &Arc<AtomicBool>) -> Self {
+        self.stop = stop.clone();
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -181,18 +193,28 @@ impl VoxPocket {
         for (index, line) in script.lines().iter().enumerate() {
             let voice = &voices[line.character.as_str()];
             let text = styled(line.style.as_deref(), &line.text);
-            let take = takes.join(format!("{}.wav", take_name(voice, &text)));
+            let take = takes.join(format!("{}.wav", take_name(voice, &text, &line.like)?));
             // The same words said twice share a take, so redo it only once.
             let redo = redo.contains(&index) && !redone.contains(&take);
             let reused = take.is_file() && !redo;
             if !reused {
                 let worker = worker.get(progress)?;
                 progress(Progress::Speaking { index });
-                worker.speak(&Job {
-                    text: &text,
-                    clip: Some(&voice.clip),
-                    transcript: Some(&voice.transcript),
-                    audio: &take,
+                worker.speak(&match &line.like {
+                    None => Job {
+                        text: &text,
+                        voice: None,
+                        clip: Some(&voice.clip),
+                        transcript: Some(&voice.transcript),
+                        audio: &take,
+                    },
+                    Some(like) => Job {
+                        text: &text,
+                        voice: Some(&voice.clip),
+                        clip: Some(&like.audio),
+                        transcript: Some(&like.words),
+                        audio: &take,
+                    },
                 })?;
                 redone.push(take.clone());
             }
@@ -245,6 +267,7 @@ impl VoxPocket {
             let unfinished = path("new.wav");
             worker.speak(&Job {
                 text: &styled(Some(&character.voice), CLIP_TEXT),
+                voice: None,
                 clip: None,
                 transcript: None,
                 audio: &unfinished,
@@ -321,8 +344,16 @@ fn styled(note: Option<&str>, text: &str) -> String {
     note.map(|note| format!("({note})")).unwrap_or_default() + text
 }
 
-fn take_name(voice: &Voice, text: &str) -> String {
-    hash(&[voice.hash.as_bytes(), text.as_bytes()])
+/// A take's name goes by all that makes it sound as it does.
+fn take_name(voice: &Voice, text: &str, like: &Option<Clip>) -> Result<String, EngineError> {
+    let (voice, text) = (voice.hash.as_bytes(), text.as_bytes());
+    Ok(match like {
+        None => hash(&[voice, text]),
+        Some(Clip { audio, words }) => {
+            let sound = std::fs::read(audio).map_err(|e| disk(audio, e))?;
+            hash(&[voice, text, &sound, words.as_bytes()])
+        }
+    })
 }
 
 /// FNV-1a. It names files, so unlike the standard library's hasher it has to

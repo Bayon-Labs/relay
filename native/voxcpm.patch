@@ -1,0 +1,299 @@
+Less memory and time for VoxCPM.cpp on the CPU, for the same sound but for
+rounding: 1.5 GB rather than 3.8, and half the time.
+
+- Caches are as long as what's said needs, not the model's 8192 positions.
+- A clip is encoded, and speech decoded, a second or so at a time.
+- Only positions that hold audio go through the audio encoder.
+- What made the speech is let go before it's decoded.
+- The two slowest steps of the audio model are loops the compiler vectorizes.
+
+build.sh applies it to the pinned commit.
+
+diff --git a/src/audio-vae.cpp b/src/audio-vae.cpp
+index 59c9df7..39177f8 100644
+--- a/src/audio-vae.cpp
++++ b/src/audio-vae.cpp
+@@ -8,6 +8,8 @@
+ #include "voxcpm/backend.h"
+ #include "voxcpm/weight-store.h"
+ 
++#include <Accelerate/Accelerate.h>
++
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -84,6 +86,26 @@ static ggml_tensor* reshape_conv1d_weight_2d(ggml_context* ctx,
+     return reshaped;
+ }
+ 
++constexpr float kSnakeEps = 1e-9f;
++
++// x + sin(alpha x)^2 / (alpha + eps), in one step rather than nine.
++static void snake_custom(ggml_tensor* dst, const ggml_tensor* x, const ggml_tensor* alpha, int ith, int nth, void*) {
++    VOXCPM_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
++    const int64_t channels = x->ne[1] * x->ne[2];
++    const int t_len = static_cast<int>(x->ne[0]);
++    for (int64_t item = channels * ith / nth; item < channels * (ith + 1) / nth; ++item) {
++        const int64_t c = item % x->ne[1];
++        const int64_t b = item / x->ne[1];
++        const float a = load_f32_scalar(static_cast<const uint8_t*>(alpha->data) + c * alpha->nb[1], alpha->type);
++        const float scale = 1.0f / (a + kSnakeEps);
++        const float* in = reinterpret_cast<const float*>(static_cast<const uint8_t*>(x->data) + b * x->nb[2] + c * x->nb[1]);
++        float* out = reinterpret_cast<float*>(static_cast<uint8_t*>(dst->data) + b * dst->nb[2] + c * dst->nb[1]);
++        for (int t = 0; t < t_len; ++t) out[t] = a * in[t];
++        vvsinf(out, out, &t_len);
++        for (int t = 0; t < t_len; ++t) out[t] = in[t] + out[t] * out[t] * scale;
++    }
++}
++
+ static void depthwise_conv_custom(ggml_tensor* dst,
+                                   const ggml_tensor* x,
+                                   const ggml_tensor* weight,
+@@ -127,18 +149,17 @@ static void depthwise_conv_custom(ggml_tensor* dst,
+         const uint8_t* w_channel = w_data + c * weight->nb[2];
+         uint8_t* dst_channel = dst_data + b * dst->nb[2] + c * dst->nb[1];
+ 
+-        for (int64_t t = 0; t < t_len; ++t) {
+-            float sum = bias_val;
+-            for (int64_t k = 0; k < kernel; ++k) {
+-                const int64_t src_t = t * op->stride + k * op->dilation - op->padding * 2;
+-                if (src_t < 0 || src_t >= t_len) {
+-                    continue;
+-                }
+-                const float x_val = load_f32_scalar(x_channel + src_t * x->nb[0], x->type);
+-                const float w_val = load_f32_scalar(w_channel + k * weight->nb[0], weight->type);
+-                sum += x_val * w_val;
++        // A weight at a time over the whole channel, which the compiler vectorizes.
++        VOXCPM_ASSERT(op->stride == 1 && x->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
++        const float* in = reinterpret_cast<const float*>(x_channel);
++        float* out = reinterpret_cast<float*>(dst_channel);
++        std::fill_n(out, t_len, bias_val);
++        for (int64_t k = 0; k < kernel; ++k) {
++            const float w_val = load_f32_scalar(w_channel + k * weight->nb[0], weight->type);
++            const int64_t shift = k * op->dilation - op->padding * 2;
++            for (int64_t t = std::max<int64_t>(0, -shift); t < std::min(t_len, t_len - shift); ++t) {
++                out[t] += in[t + shift] * w_val;
+             }
+-            *reinterpret_cast<float*>(dst_channel + t * dst->nb[0]) = sum;
+         }
+     }
+ }
+@@ -234,13 +255,9 @@ static std::string state_name(const std::string& prefix, const char* suffix) {
+ 
+ ggml_tensor* snake_activation(ggml_context* ctx, ggml_tensor* x, ggml_tensor* alpha, float eps) {
+     const int64_t channels = alpha->ne[1] > 1 ? alpha->ne[1] : alpha->ne[0];
+-    ggml_tensor* alpha_view = ggml_reshape_3d(ctx, alpha, 1, channels, 1);
+-    ggml_tensor* alpha_broadcast = ggml_repeat(ctx, alpha_view, x);
+-    ggml_tensor* alpha_eps = ggml_add1(ctx, alpha_broadcast, ggml_arange(ctx, eps, eps + 1.0f, 1.0f));
+-    ggml_tensor* ax = ggml_mul(ctx, x, alpha_broadcast);
+-    ggml_tensor* sin_sq = ggml_sqr(ctx, ggml_sin(ctx, ax));
+-    ggml_tensor* one = ggml_arange(ctx, 1.0f, 2.0f, 1.0f);
+-    return ggml_add(ctx, x, ggml_mul(ctx, sin_sq, ggml_div(ctx, ggml_repeat(ctx, one, alpha_eps), alpha_eps)));
++    VOXCPM_ASSERT(eps == kSnakeEps);
++    alpha = ggml_reshape_3d(ctx, alpha, 1, channels, 1);
++    return ggml_map_custom2(ctx, x, alpha, snake_custom, GGML_N_TASKS_MAX, nullptr);
+ }
+ 
+ AudioVAEStreamingDecodeState::~AudioVAEStreamingDecodeState() {
+@@ -734,12 +751,20 @@ ggml_tensor* AudioVAE::causal_conv1d_dw_stateful(ggml_context* ctx,
+         return causal_conv1d_dw(ctx, backend, x, weight, bias, stride, dilation, padding);
+     }
+ 
+-    VOXCPM_ASSERT(backend.type() == BackendType::CUDA);
++    VOXCPM_ASSERT(backend.type() == BackendType::CUDA || backend.type() == BackendType::CPU);
+     ggml_tensor* prev = state.take_slot(state_frames, x->ne[1], state_name);
+     ggml_tensor* x_full = ggml_concat(ctx, prev, x, 0);
+-    ggml_tensor* result = ggml_conv_1d_dw(ctx, weight, x_full, stride, 0, dilation);
+-    if (bias) {
+-        result = ggml_add(ctx, result, reshape_bias_3d(ctx, bias));
++    ggml_tensor* result;
++    if (backend.type() == BackendType::CPU) {
++        // What the kept frames give is dropped: they were only context.
++        result = causal_conv1d_dw(ctx, backend, x_full, weight, bias, stride, dilation, padding);
++        result = ggml_view_3d(ctx, result, x->ne[0], result->ne[1], result->ne[2], result->nb[1], result->nb[2],
++                              static_cast<size_t>(state_frames) * result->nb[0]);
++    } else {
++        result = ggml_conv_1d_dw(ctx, weight, x_full, stride, 0, dilation);
++        if (bias) {
++            result = ggml_add(ctx, result, reshape_bias_3d(ctx, bias));
++        }
+     }
+ 
+     const size_t state_offset = static_cast<size_t>(x_full->ne[0] - state_frames) * x_full->nb[0];
+@@ -1017,7 +1042,8 @@ ggml_tensor* AudioVAE::encode(VoxCPMContext& ctx,
+ }
+ 
+ bool AudioVAE::supports_streaming_decode(const VoxCPMBackend& backend) const {
+-    return backend.type() == BackendType::CUDA && config_.depthwise && !config_.use_noise_block;
++    return (backend.type() == BackendType::CUDA || backend.type() == BackendType::CPU) && config_.depthwise &&
++           !config_.use_noise_block;
+ }
+ 
+ bool AudioVAE::initialize_streaming_decode_state(VoxCPMBackend& backend,
+diff --git a/src/localenc.cpp b/src/localenc.cpp
+index 514f9b0..6a8ffbc 100644
+--- a/src/localenc.cpp
++++ b/src/localenc.cpp
+@@ -33,7 +33,7 @@ bool LocEncModel::init_scratch_cache(VoxCPMBackend& backend) {
+     scratch_kv_cache_ = std::make_unique<MiniCPMKVCache>(
+         config().n_layer,
+         config().n_kv_heads,
+-        config().max_length,
++        64,
+         config().head_dim());
+     scratch_kv_cache_->init(backend);
+     return true;
+diff --git a/src/locdit.cpp b/src/locdit.cpp
+index 002b6ea..755483f 100644
+--- a/src/locdit.cpp
++++ b/src/locdit.cpp
+@@ -54,7 +54,7 @@ bool LocDiTModel::init_scratch_cache(VoxCPMBackend& backend) {
+     scratch_kv_cache_ = std::make_unique<MiniCPMKVCache>(
+         config().n_layer,
+         config().n_kv_heads,
+-        config().max_length,
++        64,
+         config().head_dim());
+     scratch_kv_cache_->init(backend);
+     return true;
+diff --git a/src/server_common.cpp b/src/server_common.cpp
+index 6542cb4..cad6bfa 100644
+--- a/src/server_common.cpp
++++ b/src/server_common.cpp
+@@ -137,7 +137,7 @@ void pad_audio_for_patch_alignment(std::vector<float>& audio, size_t patch_len,
+     }
+ }
+ 
+-std::vector<float> extract_prompt_features(AudioVAE& audio_vae,
++std::vector<float> extract_window_features(AudioVAE& audio_vae,
+                                            VoxCPMBackend& backend,
+                                            std::vector<float> audio,
+                                            int sample_rate,
+@@ -175,6 +175,29 @@ std::vector<float> extract_prompt_features(AudioVAE& audio_vae,
+     return features;
+ }
+ 
++// Encodes a few patches at a time: a whole clip needs 150 MB a second. Each
++// window starts with what its first patch still hears of the ones before.
++std::vector<float> extract_prompt_features(AudioVAE& audio_vae,
++                                           VoxCPMBackend& backend,
++                                           const std::vector<float>& audio,
++                                           int sample_rate,
++                                           int patch_size,
++                                           int feat_dim) {
++    const size_t patch = static_cast<size_t>(patch_size) * audio_vae.config().hop_length();
++    const size_t step = 8 * patch;
++    const size_t before = 5 * patch;
++    std::vector<float> features;
++    for (size_t at = 0; at < audio.size(); at += step) {
++        const size_t from = at - std::min(at, before);
++        const size_t to = std::min(audio.size(), at + step);
++        const std::vector<float> window = extract_window_features(
++            audio_vae, backend, {audio.begin() + from, audio.begin() + to}, sample_rate, patch_size, feat_dim);
++        const size_t heard = (at - from) / patch * patch_size * feat_dim;
++        features.insert(features.end(), window.begin() + heard, window.end());
++    }
++    return features;
++}
++
+ PreparedConditioning build_conditioning(ChineseCharSplitTokenizer& split_tokenizer,
+                                         const std::string& effective_target_text,
+                                         const PromptFeatures& prompt,
+@@ -389,7 +412,7 @@ int stateful_audio_decode_max_window_patches(const AudioVAE& audio_vae) {
+ int stateful_audio_decode_chunk_frames(const AudioVAE& audio_vae, int patch_size) {
+     const int max_window_frames =
+         std::max(1, stateful_audio_decode_max_window_patches(audio_vae) / std::max(1, patch_size));
+-    const int requested_chunk_frames = env_int_or_default("VOXCPM_AUDIO_DECODE_CHUNK_FRAMES", 0);
++    const int requested_chunk_frames = env_int_or_default("VOXCPM_AUDIO_DECODE_CHUNK_FRAMES", 8);
+     if (requested_chunk_frames > 0) {
+         return std::min(requested_chunk_frames, max_window_frames);
+     }
+@@ -399,8 +422,7 @@ int stateful_audio_decode_chunk_frames(const AudioVAE& audio_vae, int patch_size
+ bool should_use_stateful_audio_decode(const VoxCPMBackend& backend,
+                                       const AudioVAE& audio_vae,
+                                       int total_patches) {
+-    return backend.is_gpu() &&
+-           total_patches >= stateful_audio_decode_patch_threshold(audio_vae) &&
++    return (!backend.is_gpu() || total_patches >= stateful_audio_decode_patch_threshold(audio_vae)) &&
+            audio_vae.supports_streaming_decode(backend);
+ }
+ 
+@@ -999,6 +1021,7 @@ SynthesisResult VoxCPMServiceCore::synthesize_locked(const SynthesisRequest& req
+     constexpr int kMinLen = 2;
+     const int max_attempts = retry_badcase ? std::max(1, request.retry_badcase_max_times) : 1;
+ 
++    const_cast<VoxCPMConfig&>(runtime_.config()).max_length = seq_len + max_len + 1;
+     for (int attempt = 0; attempt < max_attempts; ++attempt) {
+         VoxCPMDecodeState state = runtime_.prefill(prepared.full_text_tokens,
+                                                    prepared.text_mask,
+@@ -1119,6 +1142,8 @@ SynthesisResult VoxCPMServiceCore::synthesize_locked(const SynthesisRequest& req
+             continue;
+         }
+ 
++        // The speech is there, so what made it can go before it becomes sound.
++        runtime_.reset_request_state();
+         int prepended_context_frames = 0;
+         const int total_frames = (has_prompt_audio && request.streaming_prefix_len > 1
+                                       ? std::min(request.streaming_prefix_len - 1, prompt_audio_length)
+diff --git a/src/voxcpm.cpp b/src/voxcpm.cpp
+index eb15fe6..7ee3ade 100644
+--- a/src/voxcpm.cpp
++++ b/src/voxcpm.cpp
+@@ -536,7 +536,7 @@ VoxCPMCachedGraph& VoxCPMRuntime::ensure_locenc_sequence_to_lm_projection_graph(
+ 
+     cached.clear();
+     cached.context = std::make_unique<VoxCPMContext>(
+-        make_sequence_graph_ctx(seq_len, 65536, 524288));
++        make_sequence_graph_ctx(seq_len, 4096, 32768));
+     VoxCPMContext& graph_ctx = *cached.context;
+     cached.input0 = graph_ctx.new_tensor_3d(GGML_TYPE_F32, config_.feat_dim, config_.patch_size, seq_len);
+     ggml_set_input(cached.input0);
+@@ -1379,16 +1379,38 @@ void VoxCPMRuntime::run_embedding_masked_locenc_sequence_to_lm_projection_into(
+     VOXCPM_ASSERT(static_cast<int>(feat_mask.size()) == seq_len);
+     VOXCPM_ASSERT(static_cast<int>(ggml_nelements(output_dst)) == base_lm_.config().hidden_size * seq_len);
+ 
+-    VoxCPMCachedGraph& cached = ensure_embedding_masked_locenc_sequence_to_lm_projection_graph(seq_len);
+-    backend_->alloc_graph(cached.graph, "runtime.embedding_masked_locenc_to_lm.cached");
+-    backend_->tensor_set(cached.input0, token_ids.data(), 0, token_ids.size() * sizeof(int32_t));
+-    backend_->tensor_set(cached.input1, feat.data(), 0, feat.size() * sizeof(float));
+-    backend_->tensor_set(cached.input2, text_mask.data(), 0, text_mask.size() * sizeof(float));
+-    backend_->tensor_set(cached.input3, feat_mask.data(), 0, feat_mask.size() * sizeof(float));
+-    VOXCPM_ASSERT(backend_->compute(cached.graph) == GGML_STATUS_SUCCESS);
+-    maybe_collect_graph(cached.graph);
+-
+-    backend_->tensor_copy(cached.output, output_dst);
++    // Only the positions that hold audio are encoded, a few at a time.
++    const size_t hidden = static_cast<size_t>(base_lm_.config().hidden_size);
++    const size_t patch = static_cast<size_t>(config_.feat_dim) * config_.patch_size;
++    std::vector<float> out = run_embedding(token_ids);
++    std::vector<size_t> held;
++    for (size_t t = 0; t < static_cast<size_t>(seq_len); ++t) {
++        if (text_mask[t] == 0.0f) {
++            std::fill_n(out.begin() + t * hidden, hidden, 0.0f);
++        }
++        if (feat_mask[t] != 0.0f) {
++            held.push_back(t);
++        }
++    }
++    constexpr size_t kPatches = 8;
++    std::vector<float> patches(kPatches * patch);
++    std::vector<float> encoded(kPatches * hidden);
++    for (size_t at = 0; at < held.size(); at += kPatches) {
++        const size_t count = std::min(kPatches, held.size() - at);
++        for (size_t i = 0; i < count; ++i) {
++            std::copy_n(feat.begin() + held[at + i] * patch, patch, patches.begin() + i * patch);
++        }
++        VoxCPMCachedGraph& cached = ensure_locenc_sequence_to_lm_projection_graph(kPatches);
++        backend_->alloc_graph(cached.graph, "runtime.locenc.sequence_to_lm.cached");
++        backend_->tensor_set(cached.input0, patches.data(), 0, patches.size() * sizeof(float));
++        VOXCPM_ASSERT(backend_->compute(cached.graph) == GGML_STATUS_SUCCESS);
++        maybe_collect_graph(cached.graph);
++        backend_->tensor_get(cached.output, encoded.data(), 0, encoded.size() * sizeof(float));
++        for (size_t i = 0; i < count * hidden; ++i) {
++            out[held[at + i / hidden] * hidden + i % hidden] += encoded[i];
++        }
++    }
++    backend_->tensor_set(output_dst, out.data(), 0, out.size() * sizeof(float));
+ }
+ 
+ void VoxCPMRuntime::run_embedding_masked_locenc_sequence_to_lm_projection_from_feat_tensor_into(

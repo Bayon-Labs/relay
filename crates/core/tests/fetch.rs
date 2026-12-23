@@ -6,7 +6,7 @@ use std::time::Duration;
 use vidpipe_core::fakes::{FakeFetcher, FakeTransform, InMemoryStore};
 use vidpipe_core::{
     Banner, Command, Event, FetchErrorKind, FetchProgress, FetchReport, FetchRequest, FetchStep,
-    InstalledTool, JobId, JobStatus, Language, Notice, Pipeline, Stage, Tool, ToolsReport,
+    InstalledTool, JobId, JobStatus, Language, Notice, Pipeline, Stage, Stop, Tool, ToolsReport,
     ToolsRun, Transform, VideoRef, run_fetch, run_transform,
 };
 
@@ -104,7 +104,9 @@ fn drive(
                 Event::TransformRequested(request) => {
                     let mut reports = Vec::new();
                     let transform: &mut dyn Transform = &mut transforms[request.index];
-                    run_transform(transform, request, &mut |r| reports.push(r));
+                    run_transform(transform, request, &Stop::default(), &mut |r| {
+                        reports.push(r)
+                    });
                     for report in reports {
                         next.extend(pipeline.execute(Command::RecordTransform(report)));
                     }
@@ -365,9 +367,12 @@ fn a_running_transform_shows_its_step_and_progress_until_it_is_done() {
         .unwrap();
 
     let mut reports = Vec::new();
-    run_transform(&mut FakeTransform::new("Dub"), &request, &mut |r| {
-        reports.push(r)
-    });
+    run_transform(
+        &mut FakeTransform::new("Dub"),
+        &request,
+        &Stop::default(),
+        &mut |r| reports.push(r),
+    );
     let done = reports.pop().unwrap();
     for report in reports {
         let events = pipeline.execute(Command::RecordTransform(report));

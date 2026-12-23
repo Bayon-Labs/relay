@@ -14,8 +14,10 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -f "target/$profile/vidpipe" "$app/Contents/MacOS/vidpipe"
-# The Dub's native tools (native/build.sh), found beside vidpipe.
+# The Dub's native tools (native/build.sh), found beside vidpipe, and the data
+# they need: codesign takes only code there.
 cp -f target/native/bin/*(*) target/native/bin/*.dylib "$app/Contents/MacOS/"
+cp -f target/native/bin/*.bin "$app/Contents/Resources/"
 
 # Rebuild the icon only when its source changed.
 icns=$app/Contents/Resources/Relay.icns

@@ -11,11 +11,15 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::Deserialize;
-use vidpipe_core::{Transform, TransformError, TransformInput, TransformOutput, TransformProgress};
+use vidpipe_core::{
+    Stop, Transform, TransformError, TransformInput, TransformOutput, TransformProgress,
+};
 
 /// How long one call may take before it's stopped.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -64,7 +68,9 @@ impl From<EngineError> for TransformError {
 #[derive(Debug, Clone)]
 pub struct ClaudeCode {
     program: PathBuf,
+    model: &'static str,
     timeout: Duration,
+    stop: Stop,
     limits: Arc<Mutex<Option<Limits>>>,
 }
 
@@ -78,13 +84,28 @@ impl ClaudeCode {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            model: MODEL,
             timeout: TIMEOUT,
+            stop: Stop::default(),
             limits: Arc::default(),
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Uses `model`, such as "opus", or [`MODEL`] when that one is busy or
+    /// the Owner's plan doesn't have it.
+    pub fn with_model(mut self, model: &'static str) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// Gives up on a call once `stop` turns true.
+    pub fn with_stop(mut self, stop: &Stop) -> Self {
+        self.stop = stop.clone();
         self
     }
 
@@ -137,7 +158,18 @@ impl ClaudeCode {
     /// Asks Claude, with no tools, `system` as its instructions and `input`
     /// as the message. Returns the reply, trimmed.
     pub fn ask(&self, system: &str, input: &str) -> Result<String, EngineError> {
-        let output = self.run(system, input)?;
+        self.ask_showing(system, input, &[])
+    }
+
+    /// As [`Self::ask`], with `pictures` after the message: what each one is,
+    /// and a JPEG.
+    pub fn ask_showing(
+        &self,
+        system: &str,
+        input: &str,
+        pictures: &[(String, Vec<u8>)],
+    ) -> Result<String, EngineError> {
+        let output = self.run(system, input, pictures)?;
         let parsed = parse_stream(&output.stdout);
         if let Some(limits) = parsed.limits.clone() {
             *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = Some(limits);
@@ -171,14 +203,28 @@ impl ClaudeCode {
         }
     }
 
-    fn run(&self, system: &str, input: &str) -> Result<Output, EngineError> {
-        let mut child = Command::new(&self.program)
+    fn run(
+        &self,
+        system: &str,
+        input: &str,
+        pictures: &[(String, Vec<u8>)],
+    ) -> Result<Output, EngineError> {
+        let mut command = Command::new(&self.program);
+        let mut input = input.to_owned();
+        if !pictures.is_empty() {
+            command.args(["--input-format", "stream-json"]);
+            input = message_showing(&input, pictures);
+        }
+        if self.model != MODEL {
+            command.args(["--fallback-model", MODEL]);
+        }
+        let mut child = command
             .args(["-p", "--output-format", "stream-json", "--verbose"])
             // Nothing but the prompt: no tools, settings, hooks, MCP servers
             // or saved session.
             .args(["--tools", "", "--setting-sources", ""])
             .args(["--strict-mcp-config", "--no-session-persistence"])
-            .args(["--model", MODEL, "--system-prompt", system])
+            .args(["--model", self.model, "--system-prompt", system])
             // Away from any project, so no CLAUDE.md is picked up.
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
@@ -195,8 +241,9 @@ impl ClaudeCode {
                 details: format!("{}: {e}", self.program.display()),
             })?;
         if let Some(mut stdin) = child.stdin.take() {
+            // On its own thread, as pictures fill the pipe until they're read.
             // A closed pipe shows up as a failed call below.
-            let _ = stdin.write_all(input.as_bytes());
+            std::thread::spawn(move || stdin.write_all(input.as_bytes()));
         }
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
@@ -215,6 +262,14 @@ impl ClaudeCode {
                         details: "timed out".into(),
                     });
                 }
+                Ok(None) if self.stop.load(Ordering::Relaxed) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(EngineError {
+                        cause: "Cancelled.".into(),
+                        details: "cancelled".into(),
+                    });
+                }
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                 Err(e) => {
                     return Err(EngineError {
@@ -230,6 +285,24 @@ impl ClaudeCode {
             stderr: stderr.join().unwrap_or_default(),
         })
     }
+}
+
+/// One line of `--input-format stream-json`: `text`, then each picture under
+/// what it is.
+fn message_showing(text: &str, pictures: &[(String, Vec<u8>)]) -> String {
+    let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+    for (what, jpeg) in pictures {
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        content.push(serde_json::json!({"type": "text", "text": what}));
+        content.push(serde_json::json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/jpeg", "data": data},
+        }));
+    }
+    let message = serde_json::json!({
+        "type": "user", "message": {"role": "user", "content": content},
+    });
+    format!("{message}\n")
 }
 
 const NOT_LOGGED_IN: &str =
@@ -490,12 +563,13 @@ impl Transform for Translate {
     fn run(
         &mut self,
         input: &TransformInput,
+        stop: &Stop,
         _progress: &mut dyn FnMut(TransformProgress),
     ) -> Result<TransformOutput, TransformError> {
         if input.description.trim().is_empty() {
             return Ok(TransformOutput::default());
         }
-        let khmer = self.0.ask(
+        let khmer = self.0.clone().with_stop(stop).ask(
             &with_instructions(TRANSLATE_PROMPT, &input.instructions),
             &input.description,
         )?;
@@ -518,9 +592,10 @@ impl Transform for Hashtags {
     fn run(
         &mut self,
         input: &TransformInput,
+        stop: &Stop,
         _progress: &mut dyn FnMut(TransformProgress),
     ) -> Result<TransformOutput, TransformError> {
-        let reply = self.0.ask(
+        let reply = self.0.clone().with_stop(stop).ask(
             &with_instructions(HASHTAGS_PROMPT, &input.instructions),
             &input.description,
         )?;

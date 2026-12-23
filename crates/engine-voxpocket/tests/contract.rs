@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use vidpipe_engine_voxpocket::{EngineError, Folders, Progress, Script, SpokenLine, VoxPocket};
+use vidpipe_engine_voxpocket::{
+    Clip, EngineError, Folders, Progress, Script, SpokenLine, VoxPocket,
+};
 
 const READY: &str = r#"echo '{"event":"ready"}'"#;
 const SCENE: &str = "@dara = A young man\n@sophy = A young woman\n\
@@ -121,6 +123,39 @@ fn each_characters_lines_are_cloned_from_one_clip() {
         text(0),
         format!("(A young man){}", jobs[2]["transcript"].as_str().unwrap())
     );
+}
+
+#[test]
+fn a_line_can_be_said_like_a_recording() {
+    let setup = Setup::new();
+    setup.try_speak(SCENE, &[]).unwrap();
+    let shout = setup.path("shout.wav");
+    let speak = || {
+        let _ = std::fs::remove_file(setup.path("jobs"));
+        let like = Clip {
+            audio: shout.clone(),
+            words: "Two!".into(),
+        };
+        let script = Script::parse(SCENE).unwrap().like([None, Some(like)]);
+        let folders = setup.folders();
+        setup
+            .engine
+            .speak(&script, &folders, &[], &mut |_| {})
+            .unwrap();
+        std::fs::read_to_string(setup.path("jobs")).unwrap_or_default()
+    };
+
+    std::fs::write(&shout, "a").unwrap();
+    let job: serde_json::Value = serde_json::from_str(&speak()).unwrap();
+    assert_eq!(job["text"], "ពីរ");
+    let voice = setup.path("voices").join("sophy.wav");
+    assert_eq!(job["voice"], voice.display().to_string());
+    assert_eq!(job["clip"], shout.display().to_string());
+    assert_eq!(job["transcript"], "Two!");
+
+    assert_eq!(speak(), "", "it's kept like any take");
+    std::fs::write(&shout, "b").unwrap();
+    assert_ne!(speak(), "", "another recording is another take");
 }
 
 #[test]
@@ -274,6 +309,22 @@ fn a_crash_keeps_what_was_printed() {
 fn being_killed_by_macos_is_put_down_to_memory() {
     let setup = Setup::running("kill -9 $$");
     assert!(setup.cause().contains("out of memory"));
+}
+
+#[test]
+fn stopping_it_ends_the_worker_at_once() {
+    let setup = Setup::running(&format!("{READY}\nread -r job\nexec sleep 30"));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = setup.engine.clone().with_stop(&stop);
+    let script = Script::parse(SCENE).unwrap();
+    let started = std::time::Instant::now();
+    std::thread::scope(|s| {
+        let speaking = s.spawn(|| engine.speak(&script, &setup.folders(), &[], &mut |_| {}));
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(speaking.join().unwrap().is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

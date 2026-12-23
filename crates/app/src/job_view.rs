@@ -2,6 +2,7 @@
 //! asks, the Job's line in the bottom Progress panel, and the Review details.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -19,7 +20,7 @@ use gpui_component::progress::Progress;
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use vidpipe_core::{
     Command, DisplayStatus, FetchRequest, Fetcher, HistoryEntry, Job, JobId, JobStatus,
-    PageAvailability, PostType, PublishRequest, Publisher, ReadModel, ScheduleWindow, Stage,
+    PageAvailability, PostType, PublishRequest, Publisher, ReadModel, ScheduleWindow, Stage, Stop,
     Transform, TransformProgress, TransformRequest, VideoRef, run_fetch, run_publish,
     run_transform,
 };
@@ -45,6 +46,8 @@ pub struct JobWorker {
     /// Stops the running fetch, which is `fetching`'s, when it's cancelled.
     stopper: Option<FetchStopper>,
     fetching: Arc<Mutex<Option<JobId>>>,
+    /// The last Transform's Job, and what stops it.
+    transforming: Arc<Mutex<Option<(JobId, Stop)>>>,
 }
 
 impl JobWorker {
@@ -60,6 +63,7 @@ impl JobWorker {
             fetcher_for: None,
             stopper: None,
             fetching: Arc::default(),
+            transforming: Arc::default(),
         }
     }
 
@@ -69,9 +73,15 @@ impl JobWorker {
         self
     }
 
-    /// The Job `id` was cancelled: stop its fetch if it's running. (A
-    /// running publish can't be cancelled, and v1 has no Transforms.)
+    /// The Job `id` was cancelled: stop its fetch or Transform if one's
+    /// running. (A running publish can't be cancelled.)
     pub fn cancel(&self, id: JobId) {
+        let transforming = self.transforming.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((job, stop)) = &*transforming
+            && *job == id
+        {
+            stop.store(true, Ordering::Relaxed);
+        }
         let fetching = self.fetching.lock().unwrap_or_else(|e| e.into_inner());
         if *fetching == Some(id)
             && let Some(stopper) = &self.stopper
@@ -162,6 +172,9 @@ impl JobWorker {
 
     /// Runs the Transform `request` names on a background task.
     pub fn transform(&self, request: TransformRequest, cx: &mut Context<Workspace>) {
+        let stop = Stop::default();
+        *self.transforming.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((request.job, stop.clone()));
         let transforms = self.transforms.clone();
         let (reports, mut received) = futures::channel::mpsc::unbounded();
         cx.background_spawn(async move {
@@ -169,7 +182,7 @@ impl JobWorker {
                 return;
             };
             let mut transform = transform.lock().unwrap_or_else(|e| e.into_inner());
-            run_transform(&mut **transform, &request, &mut |report| {
+            run_transform(&mut **transform, &request, &stop, &mut |report| {
                 let _ = reports.unbounded_send(report);
             });
         })

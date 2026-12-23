@@ -4,9 +4,11 @@
 //   voxpocket-worker <model.gguf>
 //
 // Prints {"event": "ready"} once the model is loaded. Each stdin line is a
-// JSON job, {"text", "clip", "transcript", "audio"}, answered in order by
-// {"event": "spoken"} or {"event": "failed", "kind", "details"} on stdout.
-// "clip" and "transcript" are the voice to clone, or null for a new voice.
+// JSON job, {"text", "voice", "clip", "transcript", "audio"}, answered in order
+// by {"event": "spoken"} or {"event": "failed", "kind", "details"} on stdout.
+// "voice" is a clip of who speaks. "clip" is what the speech carries on from,
+// so it's said in the same mood, and "transcript" is what's said in it. Both
+// clips can be null: with neither, the voice is a new one.
 // It ends when stdin closes.
 
 #include "voxcpm/audio_io.h"
@@ -75,8 +77,9 @@ int main(int argc, char** argv) {
     }
     answer({{"event", "ready"}});
 
-    // Each voice is encoded once, however many lines it says.
+    // Each clip is encoded once, however many lines it's for.
     std::map<std::string, PromptFeatures> voices;
+    std::map<std::string, PromptFeatures> clips;
     std::string line;
     while (std::getline(std::cin, line)) {
         try {
@@ -94,17 +97,36 @@ int main(int argc, char** argv) {
             const auto chars = std::count_if(request.text.begin(), request.text.end(),
                                              [](unsigned char c) { return (c & 0xC0) != 0x80; });
             request.max_decode_steps = std::max(64, static_cast<int>((chars / 8.0 + 2.0) / 0.16));
-            if (job.contains("clip") && !job["clip"].is_null()) {
+            request.prompt.patch_size = core.patch_size();
+            request.prompt.feat_dim = core.feat_dim();
+            const auto given = [&](const char* name) { return job.contains(name) && !job[name].is_null(); };
+            const auto sound = [&](const std::string& path) {
+                const std::string bytes = read_file(path);
+                return decode_audio_from_memory(bytes.data(), bytes.size());
+            };
+            if (given("clip")) {
                 const std::string clip = job["clip"];
                 const std::string transcript = job.value("transcript", "");
                 const std::string key = clip + "\n" + transcript;
-                if (!voices.count(key)) {
-                    const std::string bytes = read_file(clip);
-                    const DecodedAudio audio = decode_audio_from_memory(bytes.data(), bytes.size());
-                    voices[key] = core.encode_prompt_audio("voice", transcript, convert_to_mono(audio),
-                                                           audio.sample_rate);
+                if (!clips.count(key)) {
+                    const DecodedAudio audio = sound(clip);
+                    clips[key] = core.encode_prompt_audio("clip", transcript, convert_to_mono(audio),
+                                                          audio.sample_rate);
                 }
-                request.prompt = voices[key];
+                request.prompt = clips[key];
+            }
+            if (given("voice")) {
+                const std::string voice = job["voice"];
+                if (!voices.count(voice)) {
+                    const DecodedAudio audio = sound(voice);
+                    voices[voice] = core.encode_reference_audio("voice", convert_to_mono(audio), audio.sample_rate);
+                }
+                const PromptFeatures& who = voices[voice];
+                if (!given("clip")) {
+                    request.prompt = who;
+                }
+                request.prompt.reference_feat = who.reference_feat;
+                request.prompt.reference_audio_length = who.reference_audio_length;
             }
             const SynthesisResult result = core.synthesize(request);
             const auto wav = encode_audio(AudioResponseFormat::Wav, result.waveform, result.sample_rate);

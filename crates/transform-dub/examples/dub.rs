@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use vidpipe_core::{Language, Transform, TransformInput};
+use vidpipe_core::{Language, Stop, Transform, TransformInput};
 use vidpipe_engine_claude::ClaudeCode;
 use vidpipe_transform_dub::Dub;
 
@@ -27,7 +27,7 @@ fn main() {
         instructions: args.next().unwrap_or_default(),
     };
     let started = Instant::now();
-    let result = dub.run(&input, &mut |p| {
+    let result = dub.run(&input, &Stop::default(), &mut |p| {
         if let Some(percent) = p.percent {
             eprintln!("{:>5.0} s  {percent}%", started.elapsed().as_secs_f64());
         }

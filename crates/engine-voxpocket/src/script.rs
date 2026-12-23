@@ -10,6 +10,7 @@
 //! ```
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// VoxPocket misreads long passages; past this many characters a line gets a
 /// [`Warning`].
@@ -29,7 +30,17 @@ pub struct Line {
     pub character: String,
     /// How it's said, in English, such as "angry and upset tone".
     pub style: Option<String>,
+    /// Said the way this is, whoever's voice it's in.
+    pub like: Option<Clip>,
     pub text: String,
+}
+
+/// A recording of someone speaking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clip {
+    pub audio: PathBuf,
+    /// The exact words said in it.
+    pub words: String,
 }
 
 /// Something in a script that will be spoken, but maybe badly.
@@ -138,6 +149,14 @@ impl Script {
         })
     }
 
+    /// Has each line said like its recording, if there's one for it.
+    pub fn like(mut self, clips: impl IntoIterator<Item = Option<Clip>>) -> Self {
+        for (line, clip) in self.lines.iter_mut().zip(clips) {
+            line.like = clip;
+        }
+        self
+    }
+
     pub fn lines(&self) -> &[Line] {
         &self.lines
     }
@@ -197,6 +216,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
     Ok(Line {
         character,
         style: style.map(Into::into),
+        like: None,
         text: text.into(),
     })
 }

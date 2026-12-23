@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use vidpipe_core::{Language, Transform, TransformInput, TransformOutput};
+use vidpipe_core::{Language, Stop, Transform, TransformInput, TransformOutput};
 use vidpipe_engine_claude::{ClaudeCode, Hashtags, Resets, Translate};
 
 /// A fake `claude` in `dir` that runs `body` (sh).
@@ -35,7 +35,7 @@ fn input(description: &str) -> TransformInput {
 
 fn run(transform: &mut dyn Transform, description: &str) -> Result<TransformOutput, String> {
     transform
-        .run(&input(description), &mut |_| {})
+        .run(&input(description), &Stop::default(), &mut |_| {})
         .map_err(|e| e.cause.unwrap_or(e.details))
 }
 
@@ -113,6 +113,48 @@ fn a_call_that_runs_too_long_is_stopped() {
 }
 
 #[test]
+fn cancelling_ends_a_call_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Stop::default();
+    let claude = ClaudeCode::new(fake(dir.path(), "exec sleep 30")).with_stop(&stop);
+    let started = std::time::Instant::now();
+    std::thread::scope(|s| {
+        let asking = s.spawn(|| claude.ask("system", "hi"));
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(asking.join().unwrap().is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn pictures_are_shown_to_the_model_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let body = format!(
+        r#"cat > {d}/said; echo "$@" > {d}/args; echo '{{"type":"result","is_error":false,"result":"ok"}}'"#
+    );
+    let claude = ClaudeCode::new(fake(dir.path(), &body)).with_model("opus");
+
+    // More than a pipe holds.
+    let picture = vec![7; 200_000];
+    let said = claude.ask_showing("system", "Who?", &[("Line 0:".into(), picture)]);
+
+    assert_eq!(said.unwrap(), "ok");
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    assert!(args.contains("--input-format stream-json"), "{args}");
+    assert!(args.contains("--model opus"), "{args}");
+    let said = std::fs::read(dir.path().join("said")).unwrap();
+    let said: serde_json::Value = serde_json::from_slice(&said).unwrap();
+    let content = &said["message"]["content"];
+    assert_eq!(content[0]["text"], "Who?");
+    assert_eq!(content[1]["text"], "Line 0:");
+    assert_eq!(content[2]["source"]["media_type"], "image/jpeg");
+    let data = content[2]["source"]["data"].as_str().unwrap();
+    assert!(data.starts_with("BwcH") && data.len() > 200_000);
+}
+
+#[test]
 fn no_answer_is_a_failure() {
     let dir = tempfile::tempdir().unwrap();
     let claude = ClaudeCode::new(fake(dir.path(), "cat > /dev/null; exit 1"));
@@ -166,7 +208,9 @@ fn the_instructions_reach_claude_in_the_system_prompt() {
     let claude = ClaudeCode::new(fake(dir.path(), body));
     let mut input = input("hi");
     input.instructions = "Playful tone".into();
-    let out = Translate(claude).run(&input, &mut |_| {}).unwrap();
+    let out = Translate(claude)
+        .run(&input, &Stop::default(), &mut |_| {})
+        .unwrap();
     assert!(out.description.unwrap().contains("Playful tone"));
 }
 

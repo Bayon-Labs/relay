@@ -4,9 +4,11 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +21,10 @@ const STDERR_LINES: usize = 60;
 #[derive(Serialize)]
 pub(crate) struct Job<'a> {
     pub text: &'a str,
-    /// The voice to clone and what's said in it; without them, `text` starts
-    /// with the voice's description.
+    /// Whose voice it is, if `clip` is only for the way it's said.
+    pub voice: Option<&'a Path>,
+    /// What the speech carries on from, in the same voice and mood, and what's
+    /// said in it; without them, `text` starts with the voice's description.
     pub clip: Option<&'a Path>,
     pub transcript: Option<&'a str>,
     pub audio: &'a Path,
@@ -41,6 +45,7 @@ pub(crate) struct Worker {
     answers: Receiver<String>,
     stderr: Option<JoinHandle<String>>,
     timeout: Duration,
+    stop: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -53,6 +58,8 @@ impl Worker {
         }
         let mut child = Command::new(&engine.worker)
             .arg(&engine.model)
+            // Else macOS keeps big blocks it's done with: 0.5 GB of them.
+            .env("MallocLargeCache", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -75,6 +82,7 @@ impl Worker {
             answers,
             stderr: Some(std::thread::spawn(move || last_lines(stderr))),
             timeout: engine.timeout,
+            stop: engine.stop.clone(),
         };
         worker.wait()?;
         Ok(worker)
@@ -93,7 +101,20 @@ impl Worker {
     }
 
     fn wait(&mut self) -> Result<(), EngineError> {
-        let line = match self.answers.recv_timeout(self.timeout) {
+        let deadline = Instant::now() + self.timeout;
+        let answer = loop {
+            let answer = self.answers.recv_timeout(Duration::from_millis(100));
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(EngineError {
+                    cause: "Cancelled.".into(),
+                    details: self.stop(),
+                });
+            }
+            if answer != Err(RecvTimeoutError::Timeout) || Instant::now() >= deadline {
+                break answer;
+            }
+        };
+        let line = match answer {
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout) => {
                 return Err(EngineError {
