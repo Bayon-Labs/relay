@@ -105,7 +105,7 @@ pub struct Workspace {
     /// The date and time picker of the scheduled Job at Review.
     schedule: Option<SchedulePicker>,
     /// The inline preview player of the shown Job, once it's fetched.
-    preview: Option<(JobId, Entity<crate::player::InlinePlayer>)>,
+    preview: Option<Entity<crate::player::InlinePlayer>>,
     /// Failures whose raw details the Owner opened with "Show details".
     shown_details: std::collections::HashSet<u64>,
     /// Each page's dockable panels, in `Section::ALL` order.
@@ -611,7 +611,7 @@ impl Workspace {
             return PanelParts::new("Details", None, placeholder("Select a Job."));
         };
         let editor = self.description.as_ref().map(|(_, state, _)| state);
-        let preview = self.preview.as_ref().map(|(_, player)| player.clone());
+        let preview = self.preview.clone();
         let rewrite = self.render_rewrite(job, cx);
         PanelParts::new(
             video_label(job),
@@ -775,29 +775,37 @@ impl Workspace {
 }
 
 impl Workspace {
-    /// Keeps a preview player for the shown Job once it has a file; a new
-    /// Job gets a new player (dropping the old one stops it).
-    fn sync_preview(&mut self, cx: &mut Context<Self>) {
+    /// Keeps the preview on the shown Job's video, once it has one: the fetched
+    /// file, then the dubbed one. Dropping the player stops it.
+    fn sync_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self
             .pipeline
             .as_ref()
             .ok()
             .and_then(|p| self.shown_job(p.read_model()))
-            .and_then(|job| Some((job.id, job.info.clone()?)));
-        let Some((id, info)) = shown else {
-            self.preview = None;
+            .and_then(|job| job.info.clone());
+        let Some(info) = shown else {
+            // Its viewer goes with it, so the shortcuts need the focus back.
+            if self.preview.take().is_some_and(|p| p.read(cx).viewing()) {
+                window.focus(&self.focus_handle, cx);
+            }
             return;
         };
-        if matches!(&self.preview, Some((showing, _)) if *showing == id) {
-            return;
-        }
         // The poster is shown at the video's own shape, letterboxed in black.
         let ratio = match info.aspect_ratio() {
             r if r > 0.0 => r.min(1.2) as f32,
             _ => 9. / 16.,
         };
-        let player = cx.new(|_| crate::player::InlinePlayer::new(info.file, info.poster, ratio));
-        self.preview = Some((id, player));
+        match &self.preview {
+            Some(player) => player.update(cx, |player, cx| {
+                player.show(info.file, info.poster, ratio, cx);
+            }),
+            None => {
+                self.preview = Some(
+                    cx.new(|_| crate::player::InlinePlayer::new(info.file, info.poster, ratio)),
+                );
+            }
+        }
     }
 }
 
@@ -805,7 +813,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_description_editor(window, cx);
         self.sync_schedule_picker(window, cx);
-        self.sync_preview(cx);
+        self.sync_preview(window, cx);
         let model = self.pipeline.as_ref().ok().map(|p| p.read_model());
         let top = self.render_top_bar(model, cx);
         let body = self.render_section(model, cx);

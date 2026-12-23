@@ -32,7 +32,7 @@ use crate::workspace::Workspace;
 
 fn main() {
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
             theme::register_fonts(cx);
